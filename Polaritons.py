@@ -1281,9 +1281,10 @@ def run_cho3_method2_fit(cube, target_mode="R-Dips"):
     act_idx = cube["act_idx"]
     base_d_list = cube["base_d_list"]
     c_list = cube.get(
-    "c_list",
-    ["i" if (np.isinf(d) or d >= 10000.0) else "c" for d in base_d_list],
-)
+        "c_list",
+        ["i" if (np.isinf(d) or d >= 10000.0) else "c" for d in base_d_list],
+    )
+
 
     layer_names = cube["layer_names"]
     wl_ex1, wl_ex2 = cube["wl_ex1"], cube["wl_ex2"]
