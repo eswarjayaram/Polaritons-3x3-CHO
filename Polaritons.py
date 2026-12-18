@@ -1242,7 +1242,11 @@ def run_cho3_method2_fit(cube, target_mode="R-Dips"):
     nk_matrix = cube["nk_matrix"]
     act_idx = cube["act_idx"]
     base_d_list = cube["base_d_list"]
-    c_list = cube["c_list"]
+    c_list = cube.get(
+    "c_list",
+    ["i" if (np.isinf(d) or d >= 10000.0) else "c" for d in base_d_list],
+)
+
     layer_names = cube["layer_names"]
     wl_ex1, wl_ex2 = cube["wl_ex1"], cube["wl_ex2"]
     E_ex1, E_ex2 = HC_EV_NM / wl_ex1, HC_EV_NM / wl_ex2
