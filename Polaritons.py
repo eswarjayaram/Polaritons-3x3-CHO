@@ -917,25 +917,66 @@ def compute_efield_profile(n_list, d_list, c_list, th_rad, lam_vac):
 with tab3:
     st.subheader("3D Unpolarized TMM Optical Simulator & 4-Branch Polariton Detector")
     cfg_t3 = st.session_state["stack_config"]
+
     col_t3_a, col_t3_b, col_t3_c = st.columns(3)
     wl_step_t3 = col_t3_a.selectbox("Wavelength Step (nm)", [1.0, 2.0, 5.0], index=1, key="t3_wls")
-    thk_range_t3 = col_t3_b.slider("Active Thickness Sweep (nm)", 30, 180, (40, 150), step=5, key="t3_thk")
+    thk_range_t3 = col_t3_b.slider("Active Thickness Sweep (nm)", 30, 190, (40, 150), step=5, key="t3_thk")
     ang_max_t3 = col_t3_c.slider("Max Incidence Angle (deg)", 10, 70, 60, step=5, key="t3_ang")
+    run_adj_t3 = st.checkbox(
+        "Compute adjacent transport layer sweeps (Pre-Layer & Post-Layer)",
+        value=True,
+        key="t3_adj_chk",
+    )
 
     if st.button("⚡ Run 3D TMM Sweep & Polariton Tracking", type="primary", key="t3_run"):
         layers = []
         for l in cfg_t3["layers"]:
             lc = dict(l)
-            lc["d"] = np.inf if str(lc.get("d", "")).strip().lower() == "inf" or np.isinf(float(lc["d"])) else float(lc["d"])
+            lc["d"] = (
+                np.inf
+                if str(lc.get("d", "")).strip().lower() == "inf" or np.isinf(float(lc["d"]))
+                else float(lc["d"])
+            )
             layers.append(lc)
         if cfg_t3.get("direction", "forward") == "reverse":
             layers = list(reversed(layers))
         layers[0]["d"], layers[-1]["d"] = np.inf, np.inf
 
-        act_idx = next((i for i, l in enumerate(layers) if l.get("is_active", False)), len(layers) // 2)
+        act_idx = next(
+            (
+                i for i, l in enumerate(layers)
+                if l.get("is_active", False) or l.get("active", False)
+                or any(tag in l["name"].lower() for tag in ("pm6", "y6", "y7", "active", "bhj", "blend"))
+            ),
+            len(layers) // 2,
+        )
         act_name = layers[act_idx]["name"]
+        saved_act_d = float(layers[act_idx]["d"])
 
-        wavelengths = np.arange(360.0, 1000.0 + 1e-6, wl_step_t3)
+        pre_idx = act_idx - 1 if (act_idx - 1 >= 1 and not np.isinf(layers[act_idx - 1]["d"])) else None
+        post_idx = act_idx + 1 if (act_idx + 1 < len(layers) - 1 and not np.isinf(layers[act_idx + 1]["d"])) else None
+        pre_name = layers[pre_idx]["name"] if pre_idx is not None else "Pre-Layer"
+        pre_d_nom = float(layers[pre_idx]["d"]) if pre_idx is not None else 0.0
+        post_name = layers[post_idx]["name"] if post_idx is not None else "Post-Layer"
+        post_d_nom = float(layers[post_idx]["d"]) if post_idx is not None else 0.0
+
+        min_wl, max_wl = 300.0, 1000.0
+        for l in layers:
+            if "nk_inline" in l:
+                df_tmp = pd.DataFrame(l["nk_inline"])
+                df_tmp.columns = [str(col).strip().lower() for col in df_tmp.columns]
+                wl_c = next(
+                    (c for c in df_tmp.columns if c in ("wavelength", "wavelenght", "wl", "lambda", "nm")),
+                    df_tmp.columns[0],
+                )
+                w_arr = pd.to_numeric(df_tmp[wl_c], errors="coerce").dropna().values.astype(float)
+                if len(w_arr) > 0:
+                    if np.max(w_arr) < 50.0:
+                        w_arr *= 1000.0
+                    min_wl = max(min_wl, float(np.min(w_arr)))
+                    max_wl = min(max_wl, max(1000.0, float(np.max(w_arr))))
+
+        wavelengths = np.arange(np.ceil(min_wl), np.floor(max_wl) + 1e-6, wl_step_t3)
         thicknesses = np.arange(float(thk_range_t3[0]), float(thk_range_t3[1]) + 1e-6, 2.0)
         angles_deg = np.arange(0.0, float(ang_max_t3) + 1e-6, 5.0)
 
@@ -944,31 +985,85 @@ with tab3:
         c_list = ["i" if (np.isinf(d) or d >= 10000.0) else "c" for d in base_d_list]
 
         wl_ex3, wl_ex1, wl_ex2 = detect_exciton_peaks(wavelengths, nk_matrix[act_idx].imag)
-        n_ang, n_wl, n_thk = len(angles_deg), len(wavelengths), len(thicknesses)
+        n_ang, n_wl, n_thk, n_layers = len(angles_deg), len(wavelengths), len(thicknesses), len(layers)
+
         R_3d = np.zeros((n_ang, n_wl, n_thk))
+        T_3d = np.zeros((n_ang, n_wl, n_thk))
         A_act_3d = np.zeros((n_ang, n_wl, n_thk))
         A_tot_3d = np.zeros((n_ang, n_wl, n_thk))
+        A_layers_4d = np.zeros((n_layers, n_ang, n_wl, n_thk))
 
-        pbar = st.progress(0, text="Computing 3D TMM Cube...")
+        pbar = st.progress(0, text="Computing Primary 3D TMM Cube...")
         for a_i, th_d in enumerate(angles_deg):
             th_r = np.deg2rad(th_d)
             for t_i, d_v in enumerate(thicknesses):
                 dl = list(base_d_list)
                 dl[act_idx] = d_v
-                rv, _, atv, alv = exact_unpolarized_tmm(nk_matrix, dl, c_list, th_r, wavelengths, need_layers=True)
+                rv, tv, atv, alv = exact_unpolarized_tmm(
+                    nk_matrix, dl, c_list, th_r, wavelengths, need_layers=True
+                )
                 R_3d[a_i, :, t_i] = rv * 100.0
+                T_3d[a_i, :, t_i] = tv * 100.0
                 A_tot_3d[a_i, :, t_i] = atv * 100.0
-                A_act_3d[a_i, :, t_i] = alv[act_idx] * 100.0
-            pbar.progress((a_i + 1) / n_ang, text=f"Simulated angle {th_d:.0f}° / {angles_deg[-1]:.0f}°")
-        pbar.empty()
+                A_layers_4d[:, a_i, :, t_i] = alv * 100.0
+                A_act_3d[a_i, :, t_i] = A_layers_4d[act_idx, a_i, :, t_i]
+            pbar.progress((a_i + 1) / n_ang, text=f"Primary sweep: angle {th_d:.0f}° / {angles_deg[-1]:.0f}°")
+
+        has_nan = bool(np.isnan(R_3d).any() or np.isnan(T_3d).any() or np.isnan(A_layers_4d).any())
+        energy_err = float(np.max(np.abs((R_3d + T_3d + np.sum(A_layers_4d, axis=0)) - 100.0)))
+        peak_act_abs = float(np.max(A_act_3d))
 
         r_dips_wl, r_dips_wt = track_polaritons_3d(R_3d, wavelengths, wl_ex3, wl_ex1, wl_ex2, mode="dip")
         a_pks_wl, a_pks_wt = track_polaritons_3d(A_act_3d, wavelengths, wl_ex3, wl_ex1, wl_ex2, mode="peak")
+        adj_sweeps = {}
+        if run_adj_t3:
+            adj_targets = [
+                x for x in ((pre_idx, pre_name, pre_d_nom), (post_idx, post_name, post_d_nom))
+                if x[0] is not None
+            ]
+            for adj_i, adj_name, adj_d_nom in adj_targets:
+                d_max_adj = max(46.0, round(adj_d_nom * 2.5 / 2.0) * 2.0)
+                d_grid_adj = np.arange(2.0, d_max_adj + 1e-6, 2.0)
+                R_adj = np.zeros((n_ang, n_wl, len(d_grid_adj)))
+                A_act_adj = np.zeros((n_ang, n_wl, len(d_grid_adj)))
+                for a_i, th_d in enumerate(angles_deg):
+                    th_r = np.deg2rad(th_d)
+                    for k_i, d_adj_v in enumerate(d_grid_adj):
+                        dl = list(base_d_list)
+                        dl[adj_i] = d_adj_v
+                        rv, _, _, alv = exact_unpolarized_tmm(
+                            nk_matrix, dl, c_list, th_r, wavelengths, need_layers=True
+                        )
+                        R_adj[a_i, :, k_i] = rv * 100.0
+                        A_act_adj[a_i, :, k_i] = alv[act_idx] * 100.0
+                    pbar.progress(
+                        (a_i + 1) / n_ang,
+                        text=f"Adjacent sweep [{adj_name}]: angle {th_d:.0f}° / {angles_deg[-1]:.0f}°",
+                    )
+                adj_sweeps[adj_name] = {
+                    "layer_idx": adj_i,
+                    "d_nom": adj_d_nom,
+                    "d_grid": d_grid_adj,
+                    "R_3d": R_adj,
+                    "A_act_3d": A_act_adj,
+                }
+        pbar.empty()
 
         st.session_state["tmm_cube"] = {
             "stack_name": cfg_t3["stack_name"],
             "act_name": act_name,
             "act_idx": act_idx,
+            "saved_act_d": saved_act_d,
+            "pre_idx": pre_idx,
+            "pre_name": pre_name,
+            "pre_d_nom": pre_d_nom,
+            "post_idx": post_idx,
+            "post_name": post_name,
+            "post_d_nom": post_d_nom,
+            "adj_sweeps": adj_sweeps,
+            "energy_err": energy_err,
+            "peak_act_abs": peak_act_abs,
+            "has_nan": has_nan,
             "layer_names": [l["name"] for l in layers],
             "base_d_list": base_d_list,
             "c_list": c_list,
@@ -977,18 +1072,22 @@ with tab3:
             "thicknesses": thicknesses,
             "angles_deg": angles_deg,
             "R_3d": R_3d,
+            "T_3d": T_3d,
             "A_act_3d": A_act_3d,
             "A_tot_3d": A_tot_3d,
+            "A_layers_4d": A_layers_4d,
             "wl_ex3": wl_ex3,
             "wl_ex1": wl_ex1,
             "wl_ex2": wl_ex2,
             "wl_up_tmm": r_dips_wl["UP"],
             "wl_mp2_tmm": r_dips_wl["MP2"],
             "wl_mp1_tmm": r_dips_wl["MP1"],
+            "wl_mp_tmm": r_dips_wl["MP1"],
             "wl_lp_tmm": r_dips_wl["LP"],
             "W_up_r": r_dips_wt["UP"],
             "W_mp2_r": r_dips_wt["MP2"],
             "W_mp1_r": r_dips_wt["MP1"],
+            "W_mp_r": r_dips_wt["MP1"],
             "W_lp_r": r_dips_wt["LP"],
             "wl_up_abs": a_pks_wl["UP"],
             "wl_mp2_abs": a_pks_wl["MP2"],
@@ -999,58 +1098,33 @@ with tab3:
             "W_mp1_a": a_pks_wt["MP1"],
             "W_lp_a": a_pks_wt["LP"],
         }
-        st.success(f"3D TMM Cube ready! Excitons detected: Ex3={wl_ex3:.0f}nm, Ex1={wl_ex1:.0f}nm, Ex2={wl_ex2:.0f}nm")
 
     if st.session_state["tmm_cube"] is not None:
         cube = st.session_state["tmm_cube"]
-        c_sl1, c_sl2, c_sl3 = st.columns(3)
-        d_sel = c_sl1.select_slider("Active Thickness (nm)", options=list(cube["thicknesses"]), value=float(cube["thicknesses"][len(cube["thicknesses"]) // 2]), key="t3_dsel")
-        th_sel = c_sl2.select_slider("Angle θ (deg)", options=list(cube["angles_deg"]), value=0.0, key="t3_thsel")
-        wl_ef_sel = c_sl3.select_slider("E-Field λ (nm)", options=list(cube["wavelengths"]), value=float(cube["wavelengths"][len(cube["wavelengths"]) // 2]), key="t3_wlsel")
-
-        t_i = list(cube["thicknesses"]).index(d_sel)
-        a_i = list(cube["angles_deg"]).index(th_sel)
-        w_i = list(cube["wavelengths"]).index(wl_ef_sel)
-
-        fig3, ((ax_r, ax_1d), (ax_a, ax_ef)) = plt.subplots(2, 2, figsize=(15, 9), dpi=120)
-        DG, WG = np.meshgrid(cube["thicknesses"], cube["wavelengths"])
-        ax_r.pcolormesh(DG, WG, cube["R_3d"][a_i], shading="nearest", cmap="viridis")
-        ax_r.axvline(d_sel, color="yellow", lw=1.5)
-        ax_r.invert_yaxis()
-        ax_r.set_title(f"Reflectance R(%) at θ={th_sel:.0f}°")
-        ax_r.set_ylabel("Wavelength (nm)")
-
-        ax_a.pcolormesh(DG, WG, cube["A_act_3d"][a_i], shading="nearest", cmap="inferno")
-        ax_a.axvline(d_sel, color="cyan", lw=1.5)
-        ax_a.invert_yaxis()
-        ax_a.set_title(f"{cube['act_name']} Abs(%) at θ={th_sel:.0f}°")
-        ax_a.set_xlabel("Thickness (nm)")
-        ax_a.set_ylabel("Wavelength (nm)")
-
-        ax_1d.plot(cube["wavelengths"], cube["A_act_3d"][a_i, :, t_i], color="#2ca02c", lw=2, label="Active Abs (%)")
-        ax_1d.plot(cube["wavelengths"], cube["R_3d"][a_i, :, t_i], color="#1f77b4", ls="--", lw=2, label="Reflectance R (%)")
-        ax_1d.set_title(f"1D Cut (d={d_sel:.0f}nm, θ={th_sel:.0f}°)")
-        ax_1d.set_xlabel("Wavelength (nm)")
-        ax_1d.set_ylabel("%")
-        ax_1d.grid(True, alpha=0.3)
-        ax_1d.legend()
-
-        dl_live = list(cube["base_d_list"])
-        dl_live[cube["act_idx"]] = d_sel
-        z_pts, e2_pts, bounds_z = compute_efield_profile(
-            cube["nk_matrix"][:, w_i].tolist(), dl_live, cube["c_list"], np.deg2rad(th_sel), wl_ef_sel
+        st.success(
+            f"**3D TMM Cube Ready** — Ready for Tab 4 (3×3 CHO Plotter Studio)\n\n"
+            f"* **Active Layer:** `{cube['act_name']}` ({cube['thicknesses'][0]:.0f}–{cube['thicknesses'][-1]:.0f} nm) | "
+            f"**Adjacent Layers:** `{cube.get('pre_name', 'None')}` & `{cube.get('post_name', 'None')}`\n"
+            f"* **Wavelength Grid:** {cube['wavelengths'][0]:.1f}–{cube['wavelengths'][-1]:.1f} nm "
+            f"({len(cube['wavelengths'])} pts) | **Angles:** 0–{cube['angles_deg'][-1]:.0f}°\n"
+            f"* **Detected Excitons:** Ex3 = {cube['wl_ex3']:.0f} nm ({HC_EV_NM/cube['wl_ex3']:.2f} eV), "
+            f"Ex1 = {cube['wl_ex1']:.0f} nm ({HC_EV_NM/cube['wl_ex1']:.2f} eV), "
+            f"Ex2 = {cube['wl_ex2']:.0f} nm ({HC_EV_NM/cube['wl_ex2']:.2f} eV)\n"
+            f"* **Sanity Check:** Max |R + T + ΣA − 100%| = `{cube.get('energy_err', 0.0):.4f}%` | "
+            f"Peak Active Abs = `{cube.get('peak_act_abs', float(np.max(cube['A_act_3d']))):.1f}%`"
         )
-        if len(z_pts) > 0:
-            ax_ef.plot(z_pts, e2_pts, color="#d62728", lw=2)
-            for z0, z1, oi in bounds_z:
-                ax_ef.axvspan(z0, z1, color="#b7eb8f" if oi == cube["act_idx"] else "#eeeeee", alpha=0.45)
-                ax_ef.axvline(z1, color="gray", ls=":", lw=0.8)
-        ax_ef.set_title(f"Optical E-Field |E(z)|² at λ={wl_ef_sel:.0f}nm")
-        ax_ef.set_xlabel("Depth z (nm)")
-        ax_ef.set_ylabel("|E(z)|²")
-        ax_ef.grid(True, alpha=0.3)
-        fig3.tight_layout()
-        st.pyplot(fig3)
+
+        adj_sweeps = cube.get("adj_sweeps", {})
+        adj_keys = list(adj_sweeps.keys())
+        adj_save_dict = {
+            "pre_idx": -1 if cube.get("pre_idx") is None else int(cube["pre_idx"]),
+            "post_idx": -1 if cube.get("post_idx") is None else int(cube["post_idx"]),
+            "adj_names": np.array(adj_keys, dtype=object),
+        }
+        for k_i, k_name in enumerate(adj_keys):
+            adj_save_dict[f"adj_d_grid_{k_i}"] = adj_sweeps[k_name]["d_grid"]
+            adj_save_dict[f"adj_R_3d_{k_i}"] = adj_sweeps[k_name]["R_3d"]
+            adj_save_dict[f"adj_A_3d_{k_i}"] = adj_sweeps[k_name]["A_act_3d"]
 
         npz_buf = io.BytesIO()
         np.savez_compressed(
@@ -1065,18 +1139,22 @@ with tab3:
             thicknesses=cube["thicknesses"],
             angles_deg=cube["angles_deg"],
             R_3d=cube["R_3d"],
+            T_3d=cube.get("T_3d", np.zeros_like(cube["R_3d"])),
             A_act_3d=cube["A_act_3d"],
             A_tot_3d=cube["A_tot_3d"],
+            A_layers_4d=cube.get("A_layers_4d", np.zeros((1, 1, 1, 1))),
             wl_ex3=cube["wl_ex3"],
             wl_ex1=cube["wl_ex1"],
             wl_ex2=cube["wl_ex2"],
             wl_up_tmm=cube["wl_up_tmm"],
             wl_mp2_tmm=cube["wl_mp2_tmm"],
             wl_mp1_tmm=cube["wl_mp1_tmm"],
+            wl_mp_tmm=cube["wl_mp1_tmm"],
             wl_lp_tmm=cube["wl_lp_tmm"],
             W_up_r=cube["W_up_r"],
             W_mp2_r=cube["W_mp2_r"],
             W_mp1_r=cube["W_mp1_r"],
+            W_mp_r=cube["W_mp1_r"],
             W_lp_r=cube["W_lp_r"],
             wl_up_abs=cube["wl_up_abs"],
             wl_mp2_abs=cube["wl_mp2_abs"],
@@ -1086,6 +1164,7 @@ with tab3:
             W_mp2_a=cube["W_mp2_a"],
             W_mp1_a=cube["W_mp1_a"],
             W_lp_a=cube["W_lp_a"],
+            **adj_save_dict,
         )
         safe_s3 = re.sub(r"[^\w\-]+", "_", str(cube["stack_name"])).strip("_") or "stack"
         st.download_button(
@@ -1094,6 +1173,7 @@ with tab3:
             file_name=f"{safe_s3}_TMM_Cube.npz",
             mime="application/octet-stream",
         )
+
 
 
 
