@@ -742,22 +742,47 @@ with tab2:
 # MODULE 3: 3D TMM OPTICAL SIMULATOR & 4-BRANCH POLARITON DETECTOR
 # ==============================================================================
 def get_complex_nk_from_layer(layer, wavelengths):
-    if "nk_inline" in layer:
-        df = pd.DataFrame(layer["nk_inline"])
+    nk_data = layer.get("nk_inline")
+    if isinstance(nk_data, dict) and len(nk_data) >= 3:
+        df = pd.DataFrame(nk_data)
         df.columns = [str(col).strip().lower() for col in df.columns]
-        wl_col = next((c for c in df.columns if c in ("wavelength", "wavelenght", "wl", "lambda", "nm")), df.columns[0])
-        n_col = next((c for c in df.columns if c in ("n", "n_val", "refractive")), df.columns[1])
-        k_col = next((c for c in df.columns if c in ("k", "k_val", "extinction")), df.columns[2])
-        df = df[[wl_col, n_col, k_col]].apply(pd.to_numeric, errors="coerce").dropna().sort_values(by=wl_col).drop_duplicates(subset=wl_col)
-        wl_d = df[wl_col].values.astype(float)
-        if np.max(wl_d) < 50.0:
-            wl_d *= 1000.0
-        n_vals = np.maximum(interp1d(wl_d, df[n_col].values.astype(float), kind="linear", bounds_error=False, fill_value="extrapolate")(wavelengths), 1e-4)
-        k_vals = np.maximum(interp1d(wl_d, df[k_col].values.astype(float), kind="linear", bounds_error=False, fill_value="extrapolate")(wavelengths), 0.0)
-        return n_vals + 1j * k_vals
+        wl_col = next(
+            (c for c in df.columns if c in ("wavelength", "wavelenght", "wl", "lambda", "nm")),
+            df.columns[0],
+        )
+        n_col = next(
+            (c for c in df.columns if c == "n" or c.startswith("n_")),
+            df.columns[1],
+        )
+        k_col = next(
+            (c for c in df.columns if c == "k" or c.startswith("k_")),
+            df.columns[2],
+        )
+        df = (
+            df[[wl_col, n_col, k_col]]
+            .apply(pd.to_numeric, errors="coerce")
+            .dropna()
+            .sort_values(by=wl_col)
+            .drop_duplicates(subset=wl_col)
+        )
+        if len(df) >= 2:
+            wl_d = df[wl_col].values.astype(float)
+            if np.max(wl_d) < 50.0:
+                wl_d *= 1000.0
+            n_vals = np.maximum(
+                interp1d(wl_d, df[n_col].values.astype(float), kind="linear", bounds_error=False, fill_value="extrapolate")(wavelengths),
+                1e-4,
+            )
+            k_vals = np.maximum(
+                interp1d(wl_d, df[k_col].values.astype(float), kind="linear", bounds_error=False, fill_value="extrapolate")(wavelengths),
+                0.0,
+            )
+            return n_vals + 1j * k_vals
+
     n_vals = np.full_like(wavelengths, max(float(layer.get("n", 1.0)), 1e-4), dtype=float)
     k_vals = np.full_like(wavelengths, max(float(layer.get("k", 0.0)), 0.0), dtype=float)
     return n_vals + 1j * k_vals
+
 
 def exact_unpolarized_tmm(nk_matrix, d_list, c_list, th_rad, wavelengths, need_layers=True):
     W = len(wavelengths)
@@ -981,6 +1006,19 @@ with tab3:
         angles_deg = np.arange(0.0, float(ang_max_t3) + 1e-6, 5.0)
 
         nk_matrix = np.array([get_complex_nk_from_layer(l, wavelengths) for l in layers])
+        st.write("**Verified Layer Optical Constants at λ = 650 nm:**")
+        w650 = int(np.argmin(np.abs(wavelengths - 650.0)))
+        st.dataframe(
+            pd.DataFrame({
+                "Layer": [l["name"] for l in layers],
+                "Thickness (nm)": [str(l["d"]) for l in layers],
+                "Source": [l.get("nk_file_name", "Constant") for l in layers],
+                "n @ 650nm": np.round(nk_matrix[:, w650].real, 4),
+                "k @ 650nm": np.round(nk_matrix[:, w650].imag, 4),
+            }),
+            use_container_width=True,
+        )
+
         base_d_list = [l["d"] for l in layers]
         c_list = ["i" if (np.isinf(d) or d >= 10000.0) else "c" for d in base_d_list]
 
