@@ -615,7 +615,13 @@ with tab2:
         )
         if load_json_up is not None and st.button("Load Uploaded JSON"):
             load_json_up.seek(0)
-            st.session_state["stack_config"] = json.load(load_json_up)
+            loaded_cfg = json.load(load_json_up)
+            st.session_state["stack_config"] = loaded_cfg
+            # Clear cached layer widget keys so Streamlit reads the new JSON values
+            for k in list(st.session_state.keys()):
+                if k.startswith(("t2_n_", "t2_d_", "t2_a_", "t2_src_", "t2_nv_", "t2_kv_", "t2_num_int", "t2_stk_name", "t2_dir")):
+                    del st.session_state[k]
+            st.rerun()
 
         if st.session_state["stack_config"] is None:
             st.session_state["stack_config"] = {
@@ -633,18 +639,23 @@ with tab2:
             }
 
         cfg = st.session_state["stack_config"]
-        cfg["stack_name"] = st.text_input("Stack Name", value=cfg["stack_name"])
+        cfg["stack_name"] = st.text_input("Stack Name", value=cfg["stack_name"], key="t2_stk_name")
         cfg["direction"] = st.radio(
             "Light Direction",
             ["forward", "reverse"],
             index=0 if cfg.get("direction", "forward") == "forward" else 1,
             horizontal=True,
+            key="t2_dir",
         )
 
         st.markdown("#### Configure Interior Layers")
-        interior = cfg["layers"][1:-1]
+        # Filter out semi-infinite boundary layers safely
+        interior = [l for l in cfg["layers"] if str(l.get("d", "")).strip().lower() != "inf"]
+        if not interior:
+            interior = [{"name": "Layer_1", "d": 50.0, "n": 1.5, "k": 0.0}]
+
         num_int = st.number_input(
-            "Number of Interior Layers", min_value=1, max_value=15, value=len(interior)
+            "Number of Interior Layers", min_value=1, max_value=15, value=len(interior), key="t2_num_int"
         )
         while len(interior) < num_int:
             interior.append({"name": f"Layer_{len(interior)+1}", "d": 50.0, "n": 1.5, "k": 0.0})
@@ -657,13 +668,22 @@ with tab2:
                 l_d = st.number_input("Thickness (nm)", min_value=0.1, max_value=2e6, value=float(lay["d"]), key=f"t2_d_{idx}")
                 is_act = st.checkbox("Active Light-Absorbing Layer", value=bool(lay.get("is_active", False)), key=f"t2_a_{idx}")
 
+                has_inline = "nk_inline" in lay
                 src_opts = ["Constant n, k", "Upload n, k File (.xlsx/.csv)"]
+                if has_inline:
+                    src_opts.insert(0, f"Loaded JSON n, k ({lay.get('nk_file_name', 'inline')})")
                 if st.session_state["nk_excel_bytes"] is not None:
                     src_opts.append("Use Tab 1 Extracted n, k")
-                src_mode = st.radio("Optical Constants Source", src_opts, key=f"t2_src_{idx}")
+
+                src_mode = st.radio("Optical Constants Source", src_opts, index=0, key=f"t2_src_{idx}")
 
                 entry = {"name": l_name, "d": l_d, "is_active": is_act}
-                if src_mode == "Constant n, k":
+                if src_mode.startswith("Loaded JSON n, k"):
+                    entry["nk_inline"] = lay["nk_inline"]
+                    entry["nk_file_name"] = lay.get("nk_file_name", "loaded_json_nk")
+                    entry["sheet_name"] = lay.get("sheet_name", 0)
+                    st.caption(f"Using embedded n, k spectrum ({len(next(iter(lay['nk_inline'].values())))} pts)")
+                elif src_mode == "Constant n, k":
                     c_n, c_k = st.columns(2)
                     entry["n"] = c_n.number_input("n", value=float(lay.get("n", 1.5)), key=f"t2_nv_{idx}")
                     entry["k"] = c_k.number_input("k", value=float(lay.get("k", 0.0)), key=f"t2_kv_{idx}")
@@ -690,7 +710,7 @@ with tab2:
                         entry["nk_inline"] = df_nk.to_dict(orient="list")
                         entry["nk_file_name"] = up_nk.name
                         entry["sheet_name"] = sh_u
-                    elif "nk_inline" in lay:
+                    elif has_inline:
                         entry["nk_inline"] = lay["nk_inline"]
                         entry["nk_file_name"] = lay.get("nk_file_name", "uploaded_nk")
                         entry["sheet_name"] = lay.get("sheet_name", 0)
@@ -700,11 +720,10 @@ with tab2:
 
                 updated_interior.append(entry)
 
-        cfg["layers"] = (
-            [{"name": "Air (Front)", "d": "inf", "n": 1.0, "k": 0.0}]
-            + updated_interior
-            + [{"name": "Air (Back)", "d": "inf", "n": 1.0, "k": 0.0}]
-        )
+        # Preserve original front/back boundary layers if present in JSON
+        front_layer = cfg["layers"][0] if str(cfg["layers"][0].get("d", "")).lower() == "inf" else {"name": "Air (Front)", "d": "inf", "n": 1.0, "k": 0.0}
+        back_layer = cfg["layers"][-1] if str(cfg["layers"][-1].get("d", "")).lower() == "inf" else {"name": "Air (Back)", "d": "inf", "n": 1.0, "k": 0.0}
+        cfg["layers"] = [front_layer] + updated_interior + [back_layer]
         st.session_state["stack_config"] = cfg
 
     with col_s2:
