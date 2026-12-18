@@ -368,6 +368,353 @@ def fit_global_films(
             "rms": rms_od,
         })
     return n_exp, k_exp, per_film, init_e, e_onset
+    # ==============================================================================
+# PART 3.1/3: MODULE 1 — TAB 1 UV-VIS N, K FITTER CONTROLS & SAMPLE SELECTION
+# ==============================================================================
+with tab1:
+    st.subheader("Multi-Thickness Gaussian Kramers–Kronig + TMM Optical Fitter")
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        uv_file = st.file_uploader(
+            "Upload Multi-Thickness UV-Vis Excel (.xlsx)",
+            type=["xlsx", "xls"],
+            key="uv_uploader",
+        )
+        sheet_choice_t1 = 0
+        if uv_file is not None:
+            uv_file.seek(0)
+            xl_prev = pd.ExcelFile(uv_file, engine="openpyxl")
+            if len(xl_prev.sheet_names) > 1:
+                sheet_choice_t1 = st.selectbox(
+                    "Select Excel Sheet", xl_prev.sheet_names, key="t1_sheet"
+                )
+        dtype_t1 = st.radio(
+            "Input Data Format",
+            ["Absorbance (OD)", "Transmittance (%)", "Transmittance (0–1)"],
+            key="t1_dtype",
+        )
+        blank_glass_t1 = st.checkbox(
+            "Baselined with blank glass slide?", value=False, key="t1_bg"
+        )
+        run_indiv_t1 = st.checkbox(
+            "Also fit individual thicknesses separately?", value=True, key="t1_indiv"
+        )
+        wl_range_t1 = st.slider(
+            "Wavelength Fit Range (nm)", 300, 1200, (360, 1150), step=5, key="t1_wl"
+        )
+        n_osc_t1 = st.slider("Gaussian Oscillators", 6, 18, 12, key="t1_nosc")
+
+    with c2:
+        if uv_file is None:
+            st.info(
+                "Upload a multi-thickness Excel file (Row 1 = Thicknesses in nm, "
+                "Row 2 = Sample Names, Row 5+ = Wavelength & Spectra)."
+            )
+        else:
+            wls_raw, vals_mat, thks_all, names_all = load_multi_thickness_excel(
+                uv_file, sheet_name=sheet_choice_t1
+            )
+            sel_samps = st.multiselect(
+                "Samples to include:", names_all, default=names_all, key="t1_samps"
+            )
+            if sel_samps:
+                s_idx = [names_all.index(s) for s in sel_samps]
+                thks_sub = thks_all[s_idx]
+                names_sub = [names_all[i] for i in s_idx]
+                vals_sub = vals_mat[:, s_idx]
+                st.dataframe(
+                    pd.DataFrame({"Sample": names_sub, "Thickness (nm)": thks_sub}).T,
+                    use_container_width=True,
+                )
+# ==============================================================================
+# PART 3.2/3: MODULE 1 — TAB 1 OPTIMIZATION, PLOTS, EXCEL EXPORT & SANITY CHECK
+# ==============================================================================
+                if st.button("🚀 Run n, k Fit", type="primary", key="t1_run"):
+                    if dtype_t1 == "Transmittance (%)":
+                        od_mat = -np.log10(np.clip(vals_sub / 100.0, 1e-6, 1.0))
+                    elif dtype_t1 == "Transmittance (0–1)":
+                        od_mat = -np.log10(np.clip(vals_sub, 1e-6, 1.0))
+                    else:
+                        od_mat = vals_sub
+
+                    wl_min = max(float(wl_range_t1[0]), float(np.min(wls_raw)))
+                    wl_max = min(float(wl_range_t1[1]), float(np.max(wls_raw)))
+                    wls_fit = np.arange(wl_min, wl_max + 1e-6, 2.0)
+                    wls_export = np.arange(wl_min, wl_max + 1.0, 2.0)
+                    od_meas_list = [
+                        np.interp(wls_fit, wls_raw, od_mat[:, i])
+                        for i in range(len(thks_sub))
+                    ]
+
+                    with st.spinner("Running Fast Vectorized KK-TMM Optimization..."):
+                        n_glob, k_glob, glob_pf, _, e_onset = fit_global_films(
+                            wls_fit,
+                            wls_export,
+                            od_meas_list,
+                            thks_sub,
+                            use_blank_glass=blank_glass_t1,
+                            n_osc=n_osc_t1,
+                        )
+                        indiv_res = []
+                        if run_indiv_t1:
+                            indiv_res = [
+                                fit_single_film(
+                                    wls_fit,
+                                    wls_export,
+                                    od_m,
+                                    d_f,
+                                    use_blank_glass=blank_glass_t1,
+                                    n_osc=n_osc_t1,
+                                )
+                                for od_m, d_f in zip(od_meas_list, thks_sub)
+                            ]
+
+                    fig1, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(17, 4.8), dpi=130)
+                    cmap = plt.get_cmap("viridis", len(thks_sub))
+                    for i, (sn, df_v, odm, rg) in enumerate(
+                        zip(names_sub, thks_sub, od_meas_list, glob_pf)
+                    ):
+                        c = cmap(i)
+                        ax1.plot(wls_fit, odm, color=c, lw=2.0, label=f"{sn} ({df_v}nm)")
+                        ax1.plot(wls_fit, rg["od_fit_grid"], color=c, ls="--", lw=1.5)
+                    ax1.set_title("Measured vs Global Fit OD")
+                    ax1.set_xlabel("Wavelength (nm)")
+                    ax1.set_ylabel("OD")
+                    ax1.grid(True, alpha=0.3)
+                    ax1.legend(fontsize=7.5, ncol=2)
+
+                    if run_indiv_t1:
+                        for i, (sn, df_v, rind) in enumerate(zip(names_sub, thks_sub, indiv_res)):
+                            ax2.plot(wls_export, rind["n_export"], color=cmap(i), lw=1.4, label=f"{sn}")
+                    ax2.plot(wls_export, n_glob, color="black", lw=2.4, ls="--", label="Global n(λ)")
+                    ax2.set_title("Refractive Index n(λ)")
+                    ax2.set_xlabel("Wavelength (nm)")
+                    ax2.set_ylabel("n")
+                    ax2.grid(True, alpha=0.3)
+                    ax2.legend(fontsize=8)
+
+                    if run_indiv_t1:
+                        for i, (sn, df_v, rind) in enumerate(zip(names_sub, thks_sub, indiv_res)):
+                            ax3.plot(wls_export, rind["k_export"], color=cmap(i), lw=1.4, label=f"{sn}")
+                    ax3.plot(wls_export, k_glob, color="black", lw=2.4, ls="--", label="Global k(λ)")
+                    ax3.set_title("Extinction Coefficient k(λ)")
+                    ax3.set_xlabel("Wavelength (nm)")
+                    ax3.set_ylabel("k")
+                    ax3.grid(True, alpha=0.3)
+                    ax3.legend(fontsize=8)
+                    fig1.tight_layout()
+                    st.pyplot(fig1)
+                    plt.close(fig1)
+
+                    buf_xl = io.BytesIO()
+                    with pd.ExcelWriter(buf_xl, engine="openpyxl") as writer:
+                        pd.DataFrame({"wavelength": wls_export, "n": n_glob, "k": k_glob}).to_excel(
+                            writer, sheet_name="Global_nk", index=False
+                        )
+                        if run_indiv_t1:
+                            comp_d = {"wavelength": wls_export, "n_Global": n_glob, "k_Global": k_glob}
+                            for sn, df_v, rind in zip(names_sub, thks_sub, indiv_res):
+                                tag = f"{sn}_{df_v:.1f}nm"
+                                comp_d[f"n_{tag}"] = rind["n_export"]
+                                comp_d[f"k_{tag}"] = rind["k_export"]
+                            pd.DataFrame(comp_d).to_excel(writer, sheet_name="nk_Comparison", index=False)
+
+                        for idx_f, (sn, df_v, odm, rg) in enumerate(
+                            zip(names_sub, thks_sub, od_meas_list, glob_pf)
+                        ):
+                            fit_df_dict = {
+                                "wavelength": wls_fit,
+                                "Measured_OD": odm,
+                                "Global_Fitted_OD": rg["od_fit_grid"],
+                            }
+                            if run_indiv_t1:
+                                fit_df_dict["Indiv_Fitted_OD"] = indiv_res[idx_f]["od_fit_grid"]
+                            pd.DataFrame(fit_df_dict).to_excel(
+                                writer, sheet_name=f"Fit_{sn}_{df_v:.1f}nm"[:31], index=False
+                            )
+
+                    bname = os.path.splitext(uv_file.name)[0]
+                    max_rms = max(r["rms"] for r in glob_pf)
+                    has_bad_nk = bool(np.isnan(n_glob).any() or np.isnan(k_glob).any() or np.min(n_glob) <= 0)
+                    st.session_state["nk_excel_bytes"] = buf_xl.getvalue()
+                    st.session_state["nk_excel_name"] = f"{bname}_GlobalAndIndividual_nk.xlsx"
+                    st.session_state["nk_sanity"] = {
+                        "max_rms": max_rms,
+                        "has_bad_nk": has_bad_nk,
+                        "n_samples": len(thks_sub),
+                        "wl_range": (float(wls_export[0]), float(wls_export[-1])),
+                    }
+
+            if st.session_state["nk_excel_bytes"] is not None:
+                s_nk = st.session_state.get("nk_sanity") or {}
+                render_sanity_box(
+                    "Tab 1 → Tab 2 Optical Constants Handoff",
+                    [
+                        ("FAIL" if s_nk.get("has_bad_nk") else "PASS", f"Kramers–Kronig n(λ), k(λ) causality & positivity ({s_nk.get('wl_range', (0, 0))[0]:.0f}–{s_nk.get('wl_range', (0, 0))[1]:.0f} nm)"),
+                        ("WARN" if s_nk.get("max_rms", 0.0) > 0.05 else "PASS", f"Max Global OD Fit RMS = {s_nk.get('max_rms', 0.0):.4f} across {s_nk.get('n_samples', 0)} film(s)"),
+                        ("PASS", f"Cached `{st.session_state['nk_excel_name']}` in session memory for Tab 2"),
+                    ],
+                )
+                st.download_button(
+                    "📥 Download Extracted n, k (.xlsx)",
+                    data=st.session_state["nk_excel_bytes"],
+                    file_name=st.session_state["nk_excel_name"],
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="t1_dl_nk",
+                )
+# ==============================================================================
+# PART 3.3/3: MODULE 2 — FILE-REFERENCED N, K RESOLVER & STACK DIAGRAM HELPERS
+# ==============================================================================
+def resolve_nk_dataframe(layer, base_dir="."):
+    if "_nk_df" in layer and layer["_nk_df"] is not None:
+        return pd.DataFrame(layer["_nk_df"])
+    if "nk_inline" in layer and layer["nk_inline"] is not None:
+        return pd.DataFrame(layer["nk_inline"])
+
+    nk_file = layer.get("nk_file") or layer.get("nk_file_name")
+    sheet = layer.get("sheet_name", 0)
+    if nk_file:
+        if (
+            st.session_state.get("nk_excel_bytes") is not None
+            and os.path.basename(str(nk_file)) == st.session_state.get("nk_excel_name")
+        ):
+            return pd.read_excel(
+                io.BytesIO(st.session_state["nk_excel_bytes"]),
+                sheet_name=sheet,
+                engine="openpyxl",
+            )
+        cand_paths = [
+            str(nk_file),
+            os.path.join(base_dir, str(nk_file)),
+            os.path.join(base_dir, os.path.basename(str(nk_file))),
+        ]
+        for p in cand_paths:
+            if p and os.path.isfile(p):
+                ext = os.path.splitext(p)[1].lower()
+                if ext in (".xlsx", ".xls"):
+                    return pd.read_excel(p, sheet_name=sheet, engine="openpyxl")
+                return pd.read_csv(p)
+    return None
+
+def export_clean_stack_json(config):
+    clean_layers = []
+    for l in config["layers"]:
+        d_val = l.get("d", l.get("thickness", 50.0))
+        is_inf = str(d_val).strip().lower() == "inf" or (
+            isinstance(d_val, (int, float)) and np.isinf(d_val)
+        )
+        entry = {
+            "name": str(l.get("name", "Layer")),
+            "d": "inf" if is_inf else float(d_val),
+            "is_active": bool(l.get("is_active", l.get("active", False))),
+        }
+        nk_ref = l.get("nk_file") or l.get("nk_file_name")
+        if nk_ref:
+            entry["nk_file"] = str(nk_ref)
+            entry["sheet_name"] = l.get("sheet_name", 0)
+        else:
+            entry["n"] = float(l.get("n", 1.0))
+            entry["k"] = float(l.get("k", 0.0))
+        clean_layers.append(entry)
+
+    return {
+        "stack_name": config.get("stack_name", "Device_Stack"),
+        "direction": config.get("direction", "forward"),
+        "nk_base_dir": config.get("nk_base_dir", "."),
+        "layers": clean_layers,
+    }
+
+def render_stack_diagram(config):
+    layers = config["layers"]
+    direction = config.get("direction", "forward")
+    plot_layers = list(reversed(layers)) if direction == "reverse" else layers
+
+    fig, ax = plt.subplots(figsize=(7.5, max(4.5, len(plot_layers) * 0.6)), dpi=120)
+    heights = [
+        0.9 if str(l.get("d", l.get("thickness", 0))).lower() == "inf"
+        else np.clip(0.55 + np.log10(max(float(l.get("d", l.get("thickness", 1.0))), 1.0)) * 0.35, 0.65, 1.8)
+        for l in plot_layers
+    ]
+    palette = ["#d9edf7", "#e8eaf6", "#e0f2f1", "#fff9c4", "#ffe0b2", "#f8bbd0", "#dcedc8", "#cfd8dc"]
+    y_curr = 0.0
+    x_left, box_w = 1.0, 4.0
+
+    for idx, (l, h) in enumerate(zip(plot_layers, heights)):
+        d_raw = l.get("d", l.get("thickness", 0.0))
+        is_inf = str(d_raw).strip().lower() == "inf"
+        is_act = bool(l.get("is_active", l.get("active", False)))
+        if is_act:
+            fc, ec, lw = "#a5d6a7", "#1b5e20", 2.2
+        elif is_inf:
+            fc, ec, lw = "#eceff1", "#607d8b", 1.2
+        else:
+            fc, ec, lw = palette[idx % len(palette)], "#37474f", 1.2
+
+        rect = patches.Rectangle(
+            (x_left, y_curr),
+            box_w,
+            h,
+            facecolor=fc,
+            edgecolor=ec,
+            linewidth=lw,
+            hatch="///" if is_inf else None,
+        )
+        ax.add_patch(rect)
+
+        if is_inf:
+            d_txt = "∞ (Semi-infinite)"
+        elif float(d_raw) >= 10000:
+            d_txt = f"{float(d_raw)/1e6:.2f} mm ({float(d_raw):.0f} nm, inc)"
+        else:
+            d_txt = f"{float(d_raw):.1f} nm"
+
+        act_txt = " [ACTIVE]" if is_act else ""
+        nk_ref = l.get("nk_file") or l.get("nk_file_name")
+        if nk_ref:
+            src_txt = f"{os.path.basename(str(nk_ref))} (sheet={l.get('sheet_name', 0)})"
+        else:
+            src_txt = f"n={l.get('n', 1.0)}, k={l.get('k', 0.0)}"
+
+        ax.text(
+            x_left + box_w / 2,
+            y_curr + h / 2,
+            f"{l['name']}{act_txt}\n{d_txt}",
+            ha="center",
+            va="center",
+            fontsize=8.5,
+            fontweight="bold" if is_act else "normal",
+        )
+        ax.text(
+            x_left + box_w + 0.2,
+            y_curr + h / 2,
+            f"← {src_txt}",
+            ha="left",
+            va="center",
+            fontsize=7.5,
+            color="#333333",
+        )
+        y_curr += h
+
+    ax.annotate(
+        f"Incident Light ({direction})",
+        xy=(x_left + box_w / 2, 0.0),
+        xytext=(x_left + box_w / 2, -0.75),
+        ha="center",
+        va="center",
+        fontsize=9.2,
+        fontweight="bold",
+        color="#d32f2f",
+        arrowprops=dict(arrowstyle="->", lw=2.0, color="#d32f2f"),
+    )
+    ax.set_xlim(0.6, 8.8)
+    ax.set_ylim(-1.1, y_curr + 0.3)
+    ax.invert_yaxis()
+    ax.axis("off")
+    ax.set_title(f"Device Stack: {config['stack_name']}", fontsize=11, fontweight="bold")
+    fig.tight_layout()
+    plt.close(fig)
+    return fig
+
 # ==============================================================================
 # PART 4/12: MODULE 2 — TAB 2 SANITY CHECK & STACK BUILDER UI (PART A)
 # ==============================================================================
