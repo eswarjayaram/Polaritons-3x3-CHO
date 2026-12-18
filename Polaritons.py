@@ -24,12 +24,33 @@ HC_EV_NM = 1239.84198
 for key, default in (
     ("nk_excel_bytes", None),
     ("nk_excel_name", "Extracted_nk.xlsx"),
+    ("nk_sanity", None),
     ("stack_config", None),
+    ("uploaded_nk_cache", {}),
     ("tmm_cube", None),
     ("cho3_fit", None),
 ):
     if key not in st.session_state:
         st.session_state[key] = default
+
+
+def render_sanity_box(title, checks):
+    """Renders a uniform pass/warn/fail sanity check banner across tabs."""
+    has_fail = any(status == "FAIL" for status, _ in checks)
+    has_warn = any(status == "WARN" for status, _ in checks)
+    lines = []
+    for status, msg in checks:
+        icon = "✅" if status == "PASS" else ("⚠️" if status == "WARN" else "❌")
+        lines.append(f"* {icon} **{status}:** {msg}")
+    body = f"**Sanity Check — {title}**\n\n" + "\n".join(lines)
+    if has_fail:
+        st.error(body)
+    elif has_warn:
+        st.warning(body)
+    else:
+        st.success(body)
+    return not has_fail
+
 
 st.title("☀️ PV Optical & Microcavity Polariton Suite")
 st.caption(
@@ -43,7 +64,6 @@ tab1, tab2, tab3, tab4 = st.tabs([
     "3️⃣ 3D TMM Simulator",
     "4️⃣ 3×3 CHO Pure Plotter Studio",
 ])
-
 # ==============================================================================
 # MODULE 1: UNIVERSAL GAUSSIAN KRAMERS-KRONIG + TMM UV-VIS FITTER
 # ==============================================================================
@@ -54,6 +74,7 @@ _Ep_row = E_KK_GRID[None, :]
 _denom = (_Ep_row**2) - (_E_col**2)
 np.fill_diagonal(_denom, np.inf)
 KK_KERNEL = (2.0 / np.pi) * (_Ep_row / _denom) * DE_KK
+
 
 def load_multi_thickness_excel(uploaded_file, sheet_name=0):
     uploaded_file.seek(0)
@@ -77,10 +98,11 @@ def load_multi_thickness_excel(uploaded_file, sheet_name=0):
         subset=data_block.columns[0]
     )
     wls = data_block.iloc[:, 0].values.astype(float)
-    if np.max(wls) < 50.0:
+    if len(wls) > 0 and np.max(wls) < 50.0:
         wls *= 1000.0
     spectra_matrix = data_block.iloc[:, 1:].values.astype(float)
     return wls, spectra_matrix, np.array(thicknesses), sample_names
+
 
 def gaussian_kk_nk(wavelengths_nm, osc_params):
     eps_inf = osc_params[0]
@@ -100,6 +122,7 @@ def gaussian_kk_nk(wavelengths_nm, osc_params):
     n = np.sqrt(0.5 * (eps_mag + eps1))
     k = np.sqrt(0.5 * np.maximum(eps_mag - eps1, 0.0))
     return n, k
+
 
 def simulate_film_on_glass_od(
     wavelengths_nm, n_film, k_film, d_film_nm, baseline_glass=False, n_glass=1.52
@@ -134,6 +157,7 @@ def simulate_film_on_glass_od(
         T_rel = np.clip(T_arr / T_blank, 1e-9, 1.5)
         return -np.log10(T_rel), T_arr
     return -np.log10(T_arr), T_arr
+
 
 def compute_baseline_od(wls, b_off, b_slope):
     return b_off + b_slope * ((wls[-1] - wls) / 1000.0)
@@ -225,6 +249,7 @@ def build_single_adaptive_oscillators(
     ub.extend([0.25, 0.45])
     return p0, lb, ub, init_energies, e_onset
 
+
 def fit_single_film(wls_fit, wls_export, od_meas, d_film, use_blank_glass, n_osc=12):
     n_osc_params = 1 + 3 * n_osc
     p0, lb, ub, _, e_onset = build_single_adaptive_oscillators(
@@ -271,6 +296,7 @@ def fit_single_film(wls_fit, wls_export, od_meas, d_film, use_blank_glass, n_osc
         "b_slope": b_slope_f,
         "rms": rms_od,
     }
+
 
 def fit_global_films(
     wls_fit, wls_export, od_meas_list, thicknesses, use_blank_glass, n_osc=12
@@ -342,291 +368,46 @@ def fit_global_films(
             "rms": rms_od,
         })
     return n_exp, k_exp, per_film, init_e, e_onset
-with tab1:
-    st.subheader("Multi-Thickness Gaussian Kramers–Kronig + TMM Optical Fitter")
-    c1, c2 = st.columns([1, 2])
-    with c1:
-        uv_file = st.file_uploader(
-            "Upload Multi-Thickness UV-Vis Excel (.xlsx)",
-            type=["xlsx", "xls"],
-            key="uv_uploader",
-        )
-        sheet_choice_t1 = 0
-        if uv_file is not None:
-            uv_file.seek(0)
-            xl_prev = pd.ExcelFile(uv_file, engine="openpyxl")
-            if len(xl_prev.sheet_names) > 1:
-                sheet_choice_t1 = st.selectbox(
-                    "Select Excel Sheet", xl_prev.sheet_names, key="t1_sheet"
-                )
-        dtype_t1 = st.radio(
-            "Input Data Format",
-            ["Absorbance (OD)", "Transmittance (%)", "Transmittance (0–1)"],
-            key="t1_dtype",
-        )
-        blank_glass_t1 = st.checkbox(
-            "Baselined with blank glass slide?", value=False, key="t1_bg"
-        )
-        run_indiv_t1 = st.checkbox(
-            "Also fit individual thicknesses separately?", value=True, key="t1_indiv"
-        )
-        wl_range_t1 = st.slider(
-            "Wavelength Fit Range (nm)", 300, 1200, (360, 1150), step=5, key="t1_wl"
-        )
-        n_osc_t1 = st.slider("Gaussian Oscillators", 6, 18, 12, key="t1_nosc")
-
-    with c2:
-        if uv_file is None:
-            st.info(
-                "Upload a multi-thickness Excel file (Row 1 = Thicknesses in nm, "
-                "Row 2 = Sample Names, Row 5+ = Wavelength & Spectra)."
-            )
-        else:
-            wls_raw, vals_mat, thks_all, names_all = load_multi_thickness_excel(
-                uv_file, sheet_name=sheet_choice_t1
-            )
-            sel_samps = st.multiselect(
-                "Samples to include:", names_all, default=names_all, key="t1_samps"
-            )
-            if sel_samps:
-                s_idx = [names_all.index(s) for s in sel_samps]
-                thks_sub = thks_all[s_idx]
-                names_sub = [names_all[i] for i in s_idx]
-                vals_sub = vals_mat[:, s_idx]
-                st.dataframe(
-                    pd.DataFrame({"Sample": names_sub, "Thickness (nm)": thks_sub}).T,
-                    use_container_width=True,
-                )
-
-                if st.button("🚀 Run n, k Fit", type="primary", key="t1_run"):
-                    if dtype_t1 == "Transmittance (%)":
-                        od_mat = -np.log10(np.clip(vals_sub / 100.0, 1e-6, 1.0))
-                    elif dtype_t1 == "Transmittance (0–1)":
-                        od_mat = -np.log10(np.clip(vals_sub, 1e-6, 1.0))
-                    else:
-                        od_mat = vals_sub
-
-                    wl_min = max(float(wl_range_t1[0]), float(np.min(wls_raw)))
-                    wl_max = min(float(wl_range_t1[1]), float(np.max(wls_raw)))
-                    wls_fit = np.arange(wl_min, wl_max + 1e-6, 2.0)
-                    wls_export = np.arange(wl_min, wl_max + 1.0, 2.0)
-                    od_meas_list = [
-                        np.interp(wls_fit, wls_raw, od_mat[:, i])
-                        for i in range(len(thks_sub))
-                    ]
-
-                    with st.spinner("Running Fast Vectorized KK-TMM Optimization..."):
-                        n_glob, k_glob, glob_pf, _, e_onset = fit_global_films(
-                            wls_fit,
-                            wls_export,
-                            od_meas_list,
-                            thks_sub,
-                            use_blank_glass=blank_glass_t1,
-                            n_osc=n_osc_t1,
-                        )
-                        indiv_res = []
-                        if run_indiv_t1:
-                            indiv_res = [
-                                fit_single_film(
-                                    wls_fit,
-                                    wls_export,
-                                    od_m,
-                                    d_f,
-                                    use_blank_glass=blank_glass_t1,
-                                    n_osc=n_osc_t1,
-                                )
-                                for od_m, d_f in zip(od_meas_list, thks_sub)
-                            ]
-
-                    fig1, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(17, 4.8), dpi=130)
-                    cmap = plt.get_cmap("viridis", len(thks_sub))
-                    for i, (sn, df_v, odm, rg) in enumerate(
-                        zip(names_sub, thks_sub, od_meas_list, glob_pf)
-                    ):
-                        c = cmap(i)
-                        ax1.plot(wls_fit, odm, color=c, lw=2.0, label=f"{sn} ({df_v}nm)")
-                        ax1.plot(wls_fit, rg["od_fit_grid"], color=c, ls="--", lw=1.5)
-                    ax1.set_title("Measured vs Global Fit OD")
-                    ax1.set_xlabel("Wavelength (nm)")
-                    ax1.set_ylabel("OD")
-                    ax1.grid(True, alpha=0.3)
-                    ax1.legend(fontsize=7.5, ncol=2)
-
-                    if run_indiv_t1:
-                        for i, (sn, df_v, rind) in enumerate(zip(names_sub, thks_sub, indiv_res)):
-                            ax2.plot(wls_export, rind["n_export"], color=cmap(i), lw=1.4, label=f"{sn}")
-                    ax2.plot(wls_export, n_glob, color="black", lw=2.4, ls="--", label="Global n(λ)")
-                    ax2.set_title("Refractive Index n(λ)")
-                    ax2.set_xlabel("Wavelength (nm)")
-                    ax2.set_ylabel("n")
-                    ax2.grid(True, alpha=0.3)
-                    ax2.legend(fontsize=8)
-
-                    if run_indiv_t1:
-                        for i, (sn, df_v, rind) in enumerate(zip(names_sub, thks_sub, indiv_res)):
-                            ax3.plot(wls_export, rind["k_export"], color=cmap(i), lw=1.4, label=f"{sn}")
-                    ax3.plot(wls_export, k_glob, color="black", lw=2.4, ls="--", label="Global k(λ)")
-                    ax3.set_title("Extinction Coefficient k(λ)")
-                    ax3.set_xlabel("Wavelength (nm)")
-                    ax3.set_ylabel("k")
-                    ax3.grid(True, alpha=0.3)
-                    ax3.legend(fontsize=8)
-                    fig1.tight_layout()
-                    st.pyplot(fig1)
-
-                    buf_xl = io.BytesIO()
-                    with pd.ExcelWriter(buf_xl, engine="openpyxl") as writer:
-                        pd.DataFrame({"wavelength": wls_export, "n": n_glob, "k": k_glob}).to_excel(
-                            writer, sheet_name="Global_nk", index=False
-                        )
-                        if run_indiv_t1:
-                            comp_d = {"wavelength": wls_export, "n_Global": n_glob, "k_Global": k_glob}
-                            for sn, df_v, rind in zip(names_sub, thks_sub, indiv_res):
-                                tag = f"{sn}_{df_v:.1f}nm"
-                                comp_d[f"n_{tag}"] = rind["n_export"]
-                                comp_d[f"k_{tag}"] = rind["k_export"]
-                            pd.DataFrame(comp_d).to_excel(writer, sheet_name="nk_Comparison", index=False)
-
-                        for idx_f, (sn, df_v, odm, rg) in enumerate(
-                            zip(names_sub, thks_sub, od_meas_list, glob_pf)
-                        ):
-                            fit_df_dict = {
-                                "wavelength": wls_fit,
-                                "Measured_OD": odm,
-                                "Global_Fitted_OD": rg["od_fit_grid"],
-                            }
-                            if run_indiv_t1:
-                                fit_df_dict["Indiv_Fitted_OD"] = indiv_res[idx_f]["od_fit_grid"]
-                            pd.DataFrame(fit_df_dict).to_excel(
-                                writer, sheet_name=f"Fit_{sn}_{df_v:.1f}nm"[:31], index=False
-                            )
-
-                    bname = os.path.splitext(uv_file.name)[0]
-                    st.session_state["nk_excel_bytes"] = buf_xl.getvalue()
-                    st.session_state["nk_excel_name"] = f"{bname}_GlobalAndIndividual_nk.xlsx"
-                    st.success("Fit complete! Saved to memory for Tab 2 & available for download below.")
-
-            if st.session_state["nk_excel_bytes"] is not None:
-                st.download_button(
-                    "📥 Download Extracted n, k (.xlsx)",
-                    data=st.session_state["nk_excel_bytes"],
-                    file_name=st.session_state["nk_excel_name"],
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-
 # ==============================================================================
-# MODULE 2: MULTILAYER TMM DEVICE STACK BUILDER & EDITOR
+# PART 4/12: MODULE 2 — TAB 2 SANITY CHECK & STACK BUILDER UI (PART A)
 # ==============================================================================
-def render_stack_diagram(config):
-    layers = config["layers"]
-    direction = config.get("direction", "forward")
-    plot_layers = list(reversed(layers)) if direction == "reverse" else layers
-
-    fig, ax = plt.subplots(figsize=(7.5, max(4.5, len(plot_layers) * 0.6)), dpi=120)
-    heights = [
-        0.9 if str(l["d"]).lower() == "inf"
-        else np.clip(0.55 + np.log10(max(float(l["d"]), 1.0)) * 0.35, 0.65, 1.8)
-        for l in plot_layers
-    ]
-    palette = ["#d9edf7", "#e8eaf6", "#e0f2f1", "#fff9c4", "#ffe0b2", "#f8bbd0", "#dcedc8", "#cfd8dc"]
-    y_curr = 0.0
-    x_left, box_w = 1.0, 4.0
-
-    for idx, (l, h) in enumerate(zip(plot_layers, heights)):
-        is_inf = str(l["d"]).lower() == "inf"
-        is_act = bool(l.get("is_active", False))
-        if is_act:
-            fc, ec, lw = "#a5d6a7", "#1b5e20", 2.2
-        elif is_inf:
-            fc, ec, lw = "#eceff1", "#607d8b", 1.2
-        else:
-            fc, ec, lw = palette[idx % len(palette)], "#37474f", 1.2
-
-        rect = patches.Rectangle(
-            (x_left, y_curr),
-            box_w,
-            h,
-            facecolor=fc,
-            edgecolor=ec,
-            linewidth=lw,
-            hatch="///" if is_inf else None,
-        )
-        ax.add_patch(rect)
-
-        if is_inf:
-            d_txt = "∞ (Semi-infinite)"
-        elif float(l["d"]) >= 10000:
-            d_txt = f"{float(l['d'])/1e6:.2f} mm ({float(l['d']):.0f} nm, inc)"
-        else:
-            d_txt = f"{float(l['d']):.1f} nm"
-
-        act_txt = " [ACTIVE]" if is_act else ""
-        if l.get("nk_file_name"):
-            src_txt = f"{l['nk_file_name']} (sheet={l.get('sheet_name', 0)})"
-        else:
-            src_txt = f"n={l.get('n', 1.0)}, k={l.get('k', 0.0)}"
-
-        ax.text(
-            x_left + box_w / 2,
-            y_curr + h / 2,
-            f"{l['name']}{act_txt}\n{d_txt}",
-            ha="center",
-            va="center",
-            fontsize=8.5,
-            fontweight="bold" if is_act else "normal",
-        )
-        ax.text(
-            x_left + box_w + 0.2,
-            y_curr + h / 2,
-            f"← {src_txt}",
-            ha="left",
-            va="center",
-            fontsize=7.5,
-            color="#333333",
-        )
-        y_curr += h
-
-    ax.annotate(
-        f"Incident Light ({direction})",
-        xy=(x_left + box_w / 2, 0.0),
-        xytext=(x_left + box_w / 2, -0.75),
-        ha="center",
-        va="center",
-        fontsize=9.2,
-        fontweight="bold",
-        color="#d32f2f",
-        arrowprops=dict(arrowstyle="->", lw=2.0, color="#d32f2f"),
-    )
-    ax.set_xlim(0.6, 8.8)
-    ax.set_ylim(-1.1, y_curr + 0.3)
-    ax.invert_yaxis()
-    ax.axis("off")
-    ax.set_title(f"Device Stack: {config['stack_name']}", fontsize=11, fontweight="bold")
-    fig.tight_layout()
-    return fig
-
 with tab2:
     st.subheader("Multilayer Optical Device Stack Builder")
-    col_s1, col_s2 = st.columns([1.2, 1.0])
+
+    # --- TAB 2 SANITY CHECK BANNER ---
+    has_t1 = st.session_state["nk_excel_bytes"] is not None
+    cur_cfg = st.session_state["stack_config"]
+    if has_t1:
+        st.success(f"Sanity Check (Tab 1 → Tab 2): Extracted `n, k` archive `{st.session_state['nk_excel_name']}` is loaded in memory and available for any layer.")
+    else:
+        st.info("Sanity Check (Tab 1 → Tab 2): No Tab 1 `n, k` archive in memory yet. You can still build stacks using Constant `n, k`, File Path References, or manual file uploads.")
+
+    col_s1, col_s2 = st.columns([1.25, 1.0])
 
     with col_s1:
         load_json_up = st.file_uploader(
-            "Optional: Load an existing Stack (.json)", type=["json"], key="t2_json_up"
+            "Load an existing Stack (.json)", type=["json"], key="t2_json_up"
         )
-        if load_json_up is not None:
-            file_sig = f"{load_json_up.name}_{load_json_up.size}"
-            if st.session_state.get("last_loaded_json_sig") != file_sig:
-                load_json_up.seek(0)
-                st.session_state["stack_config"] = json.load(load_json_up)
-                st.session_state["last_loaded_json_sig"] = file_sig
-                for k in list(st.session_state.keys()):
-                    if k.startswith(("t2_n_", "t2_d_", "t2_a_", "t2_src_", "t2_nv_", "t2_kv_", "t2_num_int", "t2_stk_name", "t2_dir")):
-                        del st.session_state[k]
-                st.rerun()
-
-            # Clear cached layer widget keys so Streamlit reads the new JSON values
+        if load_json_up is not None and st.button("Load Uploaded JSON", key="t2_load_btn"):
+            load_json_up.seek(0)
+            loaded_cfg = json.load(load_json_up)
+            norm_layers = []
+            for l in loaded_cfg.get("layers", []):
+                nl = dict(l)
+                if "d" not in nl and "thickness" in nl:
+                    nl["d"] = nl.pop("thickness")
+                if "is_active" not in nl and "active" in nl:
+                    nl["is_active"] = nl.pop("active")
+                if "nk_file" not in nl and "nk_file_name" in nl:
+                    nl["nk_file"] = nl.pop("nk_file_name")
+                norm_layers.append(nl)
+            loaded_cfg["layers"] = norm_layers
+            st.session_state["stack_config"] = loaded_cfg
             for k in list(st.session_state.keys()):
-                if k.startswith(("t2_n_", "t2_d_", "t2_a_", "t2_src_", "t2_nv_", "t2_kv_", "t2_num_int", "t2_stk_name", "t2_dir")):
+                if k.startswith((
+                    "t2_n_", "t2_d_", "t2_a_", "t2_src_", "t2_nv_", "t2_kv_",
+                    "t2_fref_", "t2_fsh_", "t2_num_int", "t2_stk_name", "t2_dir", "t2_bdir"
+                )):
                     del st.session_state[k]
             st.rerun()
 
@@ -634,6 +415,7 @@ with tab2:
             st.session_state["stack_config"] = {
                 "stack_name": "Ag_Cavity_PM6_Y7",
                 "direction": "forward",
+                "nk_base_dir": ".",
                 "layers": [
                     {"name": "Air (Front)", "d": "inf", "n": 1.0, "k": 0.0},
                     {"name": "Ag Top Mirror", "d": 30.0, "n": 0.13, "k": 4.0},
@@ -646,8 +428,15 @@ with tab2:
             }
 
         cfg = st.session_state["stack_config"]
-        cfg["stack_name"] = st.text_input("Stack Name", value=cfg["stack_name"], key="t2_stk_name")
-        cfg["direction"] = st.radio(
+        c_meta1, c_meta2 = st.columns([1.4, 1.0])
+        stk_name_val = c_meta1.text_input("Stack Name", value=cfg.get("stack_name", "Device_Stack"), key="t2_stk_name")
+        nk_base_dir_val = c_meta2.text_input(
+            "n, k Files Folder Path",
+            value=cfg.get("nk_base_dir", "."),
+            help="Folder where referenced n, k .xlsx/.csv files live on disk.",
+            key="t2_bdir",
+        )
+        dir_val = st.radio(
             "Light Direction",
             ["forward", "reverse"],
             index=0 if cfg.get("direction", "forward") == "forward" else 1,
@@ -656,8 +445,10 @@ with tab2:
         )
 
         st.markdown("#### Configure Interior Layers")
-        # Filter out semi-infinite boundary layers safely
-        interior = [l for l in cfg["layers"] if str(l.get("d", "")).strip().lower() != "inf"]
+        interior = [
+            l for l in cfg["layers"]
+            if str(l.get("d", l.get("thickness", ""))).strip().lower() != "inf"
+        ]
         if not interior:
             interior = [{"name": "Layer_1", "d": 50.0, "n": 1.5, "k": 0.0}]
 
@@ -667,41 +458,64 @@ with tab2:
         while len(interior) < num_int:
             interior.append({"name": f"Layer_{len(interior)+1}", "d": 50.0, "n": 1.5, "k": 0.0})
         interior = interior[: int(num_int)]
-
+# ==============================================================================
+# PART 5/12: MODULE 2 — TAB 2 LAYER EDITOR LOOP, DIAGRAM & JSON EXPORT
+# ==============================================================================
         updated_interior = []
         for idx, lay in enumerate(interior):
-            with st.expander(f"Layer {idx+1}: {lay['name']} ({lay['d']} nm)", expanded=False):
-                l_name = st.text_input("Name", value=lay["name"], key=f"t2_n_{idx}")
-                l_d = st.number_input("Thickness (nm)", min_value=0.1, max_value=2e6, value=float(lay["d"]), key=f"t2_d_{idx}")
-                is_act = st.checkbox("Active Light-Absorbing Layer", value=bool(lay.get("is_active", False)), key=f"t2_a_{idx}")
+            d_init = float(lay.get("d", lay.get("thickness", 50.0)))
+            act_init = bool(lay.get("is_active", lay.get("active", False)))
+            existing_ref = lay.get("nk_file") or lay.get("nk_file_name")
 
-                has_inline = "nk_inline" in lay
-                src_opts = ["Constant n, k", "Upload n, k File (.xlsx/.csv)"]
-                if has_inline:
-                    src_opts.insert(0, f"Loaded JSON n, k ({lay.get('nk_file_name', 'inline')})")
+            with st.expander(f"Layer {idx+1}: {lay['name']} ({d_init:.1f} nm)", expanded=False):
+                l_name = st.text_input("Name", value=lay["name"], key=f"t2_n_{idx}")
+                l_d = st.number_input("Thickness (nm)", min_value=0.1, max_value=2e6, value=d_init, key=f"t2_d_{idx}")
+                is_act = st.checkbox("Active Light-Absorbing Layer", value=act_init, key=f"t2_a_{idx}")
+
+                src_opts = ["Constant n, k", "File Path Reference (.xlsx/.csv)", "Upload n, k File (.xlsx/.csv)"]
                 if st.session_state["nk_excel_bytes"] is not None:
                     src_opts.append("Use Tab 1 Extracted n, k")
 
-                src_mode = st.radio("Optical Constants Source", src_opts, index=0, key=f"t2_src_{idx}")
+                default_src_idx = 1 if existing_ref else 0
+                src_mode = st.radio("Optical Constants Source", src_opts, index=default_src_idx, key=f"t2_src_{idx}")
 
-                entry = {"name": l_name, "d": l_d, "is_active": is_act}
-                if src_mode.startswith("Loaded JSON n, k"):
-                    entry["nk_inline"] = lay["nk_inline"]
-                    entry["nk_file_name"] = lay.get("nk_file_name", "loaded_json_nk")
-                    entry["sheet_name"] = lay.get("sheet_name", 0)
-                    st.caption(f"Using embedded n, k spectrum ({len(next(iter(lay['nk_inline'].values())))} pts)")
-                elif src_mode == "Constant n, k":
+                entry = {"name": l_name, "d": float(l_d), "is_active": bool(is_act)}
+                if src_mode == "Constant n, k":
                     c_n, c_k = st.columns(2)
                     entry["n"] = c_n.number_input("n", value=float(lay.get("n", 1.5)), key=f"t2_nv_{idx}")
                     entry["k"] = c_k.number_input("k", value=float(lay.get("k", 0.0)), key=f"t2_kv_{idx}")
+
+                elif src_mode == "File Path Reference (.xlsx/.csv)":
+                    c_fp, c_fs = st.columns([2, 1])
+                    f_ref = c_fp.text_input(
+                        "File Name or Path",
+                        value=str(existing_ref or ""),
+                        placeholder="e.g. PM6_Y7_nk.xlsx",
+                        key=f"t2_fref_{idx}",
+                    )
+                    sh_raw = c_fs.text_input(
+                        "Sheet Name / Index",
+                        value=str(lay.get("sheet_name", 0)),
+                        key=f"t2_fsh_{idx}",
+                    )
+                    sh_val = int(sh_raw) if sh_raw.strip().isdigit() else sh_raw.strip()
+                    entry["nk_file"] = f_ref.strip()
+                    entry["sheet_name"] = sh_val
+                    test_df = resolve_nk_dataframe(entry, base_dir=nk_base_dir_val)
+                    if test_df is not None:
+                        st.caption(f"✅ Resolved `{os.path.basename(f_ref)}` ({len(test_df)} rows)")
+                    elif f_ref.strip():
+                        st.warning(f"⚠️ File not found at `{f_ref}` (check folder path above or upload below).")
+
                 elif src_mode == "Use Tab 1 Extracted n, k":
                     xl_t1 = pd.ExcelFile(io.BytesIO(st.session_state["nk_excel_bytes"]), engine="openpyxl")
                     sh_t1 = st.selectbox("Sheet", xl_t1.sheet_names, key=f"t2_t1sh_{idx}")
                     df_nk = pd.read_excel(io.BytesIO(st.session_state["nk_excel_bytes"]), sheet_name=sh_t1, engine="openpyxl")
-                    entry["nk_inline"] = df_nk.to_dict(orient="list")
-                    entry["nk_file_name"] = st.session_state["nk_excel_name"]
+                    entry["nk_file"] = st.session_state["nk_excel_name"]
                     entry["sheet_name"] = sh_t1
-                else:
+                    entry["_nk_df"] = df_nk.to_dict(orient="list")
+
+                else:  # Upload n, k File (.xlsx/.csv)
                     up_nk = st.file_uploader("Upload n, k (.xlsx/.csv)", type=["xlsx", "xls", "csv"], key=f"t2_up_{idx}")
                     if up_nk is not None:
                         up_nk.seek(0)
@@ -714,12 +528,15 @@ with tab2:
                         else:
                             sh_u = 0
                             df_nk = pd.read_csv(up_nk)
-                        entry["nk_inline"] = df_nk.to_dict(orient="list")
-                        entry["nk_file_name"] = up_nk.name
+                        entry["nk_file"] = up_nk.name
                         entry["sheet_name"] = sh_u
-                    elif has_inline:
-                        entry["nk_inline"] = lay["nk_inline"]
-                        entry["nk_file_name"] = lay.get("nk_file_name", "uploaded_nk")
+                        entry["_nk_df"] = df_nk.to_dict(orient="list")
+                    elif "_nk_df" in lay:
+                        entry["nk_file"] = existing_ref or "uploaded_nk"
+                        entry["sheet_name"] = lay.get("sheet_name", 0)
+                        entry["_nk_df"] = lay["_nk_df"]
+                    elif existing_ref:
+                        entry["nk_file"] = existing_ref
                         entry["sheet_name"] = lay.get("sheet_name", 0)
                     else:
                         entry["n"] = float(lay.get("n", 1.5))
@@ -727,44 +544,54 @@ with tab2:
 
                 updated_interior.append(entry)
 
-        # Preserve original front/back boundary layers if present in JSON
         front_layer = cfg["layers"][0] if str(cfg["layers"][0].get("d", "")).lower() == "inf" else {"name": "Air (Front)", "d": "inf", "n": 1.0, "k": 0.0}
         back_layer = cfg["layers"][-1] if str(cfg["layers"][-1].get("d", "")).lower() == "inf" else {"name": "Air (Back)", "d": "inf", "n": 1.0, "k": 0.0}
-        cfg["layers"] = [front_layer] + updated_interior + [back_layer]
-        st.session_state["stack_config"] = cfg
+
+        new_cfg = {
+            "stack_name": stk_name_val,
+            "direction": dir_val,
+            "nk_base_dir": nk_base_dir_val,
+            "layers": [front_layer] + updated_interior + [back_layer],
+        }
+        st.session_state["stack_config"] = new_cfg
 
     with col_s2:
         st.pyplot(render_stack_diagram(st.session_state["stack_config"]))
-        json_str = json.dumps(st.session_state["stack_config"], indent=2)
+
+        # --- TAB 2 → TAB 3 HANDOFF SANITY CHECK ---
+        active_cnt = sum(1 for l in updated_interior if l.get("is_active"))
+        missing_refs = [
+            l["name"] for l in updated_interior
+            if l.get("nk_file") and resolve_nk_dataframe(l, base_dir=nk_base_dir_val) is None
+        ]
+        if missing_refs:
+            st.error(f"Sanity Check (Tab 2 → Tab 3): Unresolved `n, k` file(s) for layer(s): {', '.join(missing_refs)}. Fix paths or upload files before running Tab 3.")
+        elif active_cnt == 0:
+            st.warning("Sanity Check (Tab 2 → Tab 3): No layer is marked as `[ACTIVE]`. Tab 3 will auto-guess the middle/organic layer.")
+        else:
+            st.success(f"Sanity Check (Tab 2 → Tab 3): Stack `{stk_name_val}` synced ({len(updated_interior)} interior layers, {active_cnt} active, all `n, k` sources resolved).")
+
+        clean_export_dict = export_clean_stack_json(st.session_state["stack_config"])
+        json_str = json.dumps(clean_export_dict, indent=2)
         safe_s = re.sub(r"[^\w\-]+", "_", st.session_state["stack_config"]["stack_name"]).strip("_") or "stack"
         st.download_button(
             "📥 Download Stack Configuration (.json)",
             data=json_str,
             file_name=f"{safe_s}.json",
             mime="application/json",
+            key="t2_dl_json",
         )
-
-
 # ==============================================================================
-# MODULE 3: 3D TMM OPTICAL SIMULATOR & 4-BRANCH POLARITON DETECTOR
+# PART 6/12: MODULE 3 — 3D TMM SIMULATOR & 4-BRANCH POLARITON TRACKING HELPERS
 # ==============================================================================
-def get_complex_nk_from_layer(layer, wavelengths):
-    nk_data = layer.get("nk_inline")
-    if isinstance(nk_data, dict) and len(nk_data) >= 3:
-        df = pd.DataFrame(nk_data)
+def get_complex_nk_from_layer(layer, wavelengths, base_dir="."):
+    df = resolve_nk_dataframe(layer, base_dir=base_dir)
+    if df is not None:
+        df = df.copy()
         df.columns = [str(col).strip().lower() for col in df.columns]
-        wl_col = next(
-            (c for c in df.columns if c in ("wavelength", "wavelenght", "wl", "lambda", "nm")),
-            df.columns[0],
-        )
-        n_col = next(
-            (c for c in df.columns if c == "n" or c.startswith("n_")),
-            df.columns[1],
-        )
-        k_col = next(
-            (c for c in df.columns if c == "k" or c.startswith("k_")),
-            df.columns[2],
-        )
+        wl_col = next((c for c in df.columns if c in ("wavelength", "wavelenght", "wl", "lambda", "nm")), df.columns[0])
+        n_col = next((c for c in df.columns if c in ("n", "n_val", "refractive")), df.columns[1])
+        k_col = next((c for c in df.columns if c in ("k", "k_val", "extinction")), df.columns[2])
         df = (
             df[[wl_col, n_col, k_col]]
             .apply(pd.to_numeric, errors="coerce")
@@ -772,24 +599,28 @@ def get_complex_nk_from_layer(layer, wavelengths):
             .sort_values(by=wl_col)
             .drop_duplicates(subset=wl_col)
         )
-        if len(df) >= 2:
-            wl_d = df[wl_col].values.astype(float)
-            if np.max(wl_d) < 50.0:
-                wl_d *= 1000.0
-            n_vals = np.maximum(
-                interp1d(wl_d, df[n_col].values.astype(float), kind="linear", bounds_error=False, fill_value="extrapolate")(wavelengths),
-                1e-4,
-            )
-            k_vals = np.maximum(
-                interp1d(wl_d, df[k_col].values.astype(float), kind="linear", bounds_error=False, fill_value="extrapolate")(wavelengths),
-                0.0,
-            )
-            return n_vals + 1j * k_vals
+        wl_d = df[wl_col].values.astype(float)
+        if np.max(wl_d) < 50.0:
+            wl_d *= 1000.0
+        n_vals = np.maximum(
+            interp1d(wl_d, df[n_col].values.astype(float), kind="linear", bounds_error=False, fill_value="extrapolate")(wavelengths),
+            1e-4,
+        )
+        k_vals = np.maximum(
+            interp1d(wl_d, df[k_col].values.astype(float), kind="linear", bounds_error=False, fill_value="extrapolate")(wavelengths),
+            0.0,
+        )
+        return n_vals + 1j * k_vals
+
+    if layer.get("nk_file") or layer.get("nk_file_name"):
+        raise FileNotFoundError(
+            f"Layer '{layer.get('name')}' references file '{layer.get('nk_file') or layer.get('nk_file_name')}', "
+            f"which could not be found in '{base_dir}'. Upload the file in Tab 2 or update 'n, k Files Folder Path'."
+        )
 
     n_vals = np.full_like(wavelengths, max(float(layer.get("n", 1.0)), 1e-4), dtype=float)
     k_vals = np.full_like(wavelengths, max(float(layer.get("k", 0.0)), 0.0), dtype=float)
     return n_vals + 1j * k_vals
-
 
 def exact_unpolarized_tmm(nk_matrix, d_list, c_list, th_rad, wavelengths, need_layers=True):
     W = len(wavelengths)
@@ -945,10 +776,48 @@ def compute_efield_profile(n_list, d_list, c_list, th_rad, lam_vac):
         z_c += thick
     return z_pts, e2_pts, boundaries
 
-
+# ==============================================================================
+# PART 7A: MODULE 3 — TAB 3 INCOMING SANITY CHECK & 3D TMM SWEEP COMPUTATION
+# ==============================================================================
 with tab3:
     st.subheader("3D Unpolarized TMM Optical Simulator & 4-Branch Polariton Detector")
     cfg_t3 = st.session_state["stack_config"]
+    base_dir_t3 = cfg_t3.get("nk_base_dir", ".")
+
+    # --- TAB 3 INCOMING STACK SANITY CHECK ---
+    summary_rows = []
+    unresolved_layers = []
+    for idx_l, l in enumerate(cfg_t3["layers"]):
+        df_chk = resolve_nk_dataframe(l, base_dir=base_dir_t3)
+        ref_name = l.get("nk_file") or l.get("nk_file_name")
+        if df_chk is not None:
+            src_status = f"✅ File: {os.path.basename(str(ref_name))} ({len(df_chk)} pts)"
+        elif ref_name:
+            src_status = f"❌ Missing File: {ref_name}"
+            unresolved_layers.append(l["name"])
+        else:
+            src_status = f"Constant (n={l.get('n', 1.0)}, k={l.get('k', 0.0)})"
+        summary_rows.append({
+            "Order": idx_l,
+            "Layer": l["name"],
+            "d (nm)": l.get("d", l.get("thickness")),
+            "Active": "✅" if l.get("is_active", l.get("active", False)) else "",
+            "Optical Constants": src_status,
+        })
+
+    if unresolved_layers:
+        st.error(
+            f"Sanity Check (Tab 2 → Tab 3): Missing `n, k` files for: **{', '.join(unresolved_layers)}**. "
+            f"Go back to Tab 2 to verify 'n, k Files Folder Path' (`{base_dir_t3}`) or upload the files."
+        )
+    else:
+        st.success(
+            f"Sanity Check (Tab 2 → Tab 3): Active stack **`{cfg_t3['stack_name']}`** "
+            f"(`{cfg_t3.get('direction', 'forward')}`, {len(cfg_t3['layers'])} total layers) verified and ready."
+        )
+
+    with st.expander("📋 Inspect Verified Stack Table Before Running", expanded=False):
+        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
 
     col_t3_a, col_t3_b, col_t3_c = st.columns(3)
     wl_step_t3 = col_t3_a.selectbox("Wavelength Step (nm)", [1.0, 2.0, 5.0], index=1, key="t3_wls")
@@ -964,10 +833,11 @@ with tab3:
         layers = []
         for l in cfg_t3["layers"]:
             lc = dict(l)
+            d_raw = lc.get("d", lc.get("thickness", 0.0))
             lc["d"] = (
                 np.inf
-                if str(lc.get("d", "")).strip().lower() == "inf" or np.isinf(float(lc["d"]))
-                else float(lc["d"])
+                if str(d_raw).strip().lower() == "inf" or np.isinf(float(d_raw))
+                else float(d_raw)
             )
             layers.append(lc)
         if cfg_t3.get("direction", "forward") == "reverse":
@@ -994,8 +864,9 @@ with tab3:
 
         min_wl, max_wl = 300.0, 1000.0
         for l in layers:
-            if "nk_inline" in l:
-                df_tmp = pd.DataFrame(l["nk_inline"])
+            df_tmp = resolve_nk_dataframe(l, base_dir=base_dir_t3)
+            if df_tmp is not None:
+                df_tmp = df_tmp.copy()
                 df_tmp.columns = [str(col).strip().lower() for col in df_tmp.columns]
                 wl_c = next(
                     (c for c in df_tmp.columns if c in ("wavelength", "wavelenght", "wl", "lambda", "nm")),
@@ -1012,19 +883,11 @@ with tab3:
         thicknesses = np.arange(float(thk_range_t3[0]), float(thk_range_t3[1]) + 1e-6, 2.0)
         angles_deg = np.arange(0.0, float(ang_max_t3) + 1e-6, 5.0)
 
-        nk_matrix = np.array([get_complex_nk_from_layer(l, wavelengths) for l in layers])
-        st.write("**Verified Layer Optical Constants at λ = 650 nm:**")
-        w650 = int(np.argmin(np.abs(wavelengths - 650.0)))
-        st.dataframe(
-            pd.DataFrame({
-                "Layer": [l["name"] for l in layers],
-                "Thickness (nm)": [str(l["d"]) for l in layers],
-                "Source": [l.get("nk_file_name", "Constant") for l in layers],
-                "n @ 650nm": np.round(nk_matrix[:, w650].real, 4),
-                "k @ 650nm": np.round(nk_matrix[:, w650].imag, 4),
-            }),
-            use_container_width=True,
-        )
+        try:
+            nk_matrix = np.array([get_complex_nk_from_layer(l, wavelengths, base_dir=base_dir_t3) for l in layers])
+        except FileNotFoundError as exc:
+            st.error(str(exc))
+            st.stop()
 
         base_d_list = [l["d"] for l in layers]
         c_list = ["i" if (np.isinf(d) or d >= 10000.0) else "c" for d in base_d_list]
@@ -1053,7 +916,9 @@ with tab3:
                 A_layers_4d[:, a_i, :, t_i] = alv * 100.0
                 A_act_3d[a_i, :, t_i] = A_layers_4d[act_idx, a_i, :, t_i]
             pbar.progress((a_i + 1) / n_ang, text=f"Primary sweep: angle {th_d:.0f}° / {angles_deg[-1]:.0f}°")
-
+# ==============================================================================
+# PART 7B: MODULE 3 — TAB 3 POLARITON TRACKING, ADJACENT SWEEPS & .NPZ EXPORT
+# ==============================================================================
         has_nan = bool(np.isnan(R_3d).any() or np.isnan(T_3d).any() or np.isnan(A_layers_4d).any())
         energy_err = float(np.max(np.abs((R_3d + T_3d + np.sum(A_layers_4d, axis=0)) - 100.0)))
         peak_act_abs = float(np.max(A_act_3d))
@@ -1143,21 +1008,28 @@ with tab3:
             "W_mp1_a": a_pks_wt["MP1"],
             "W_lp_a": a_pks_wt["LP"],
         }
+        st.session_state["cho3_fit"] = None
 
     if st.session_state["tmm_cube"] is not None:
         cube = st.session_state["tmm_cube"]
-        st.success(
-            f"**3D TMM Cube Ready** — Ready for Tab 4 (3×3 CHO Plotter Studio)\n\n"
-            f"* **Active Layer:** `{cube['act_name']}` ({cube['thicknesses'][0]:.0f}–{cube['thicknesses'][-1]:.0f} nm) | "
-            f"**Adjacent Layers:** `{cube.get('pre_name', 'None')}` & `{cube.get('post_name', 'None')}`\n"
-            f"* **Wavelength Grid:** {cube['wavelengths'][0]:.1f}–{cube['wavelengths'][-1]:.1f} nm "
-            f"({len(cube['wavelengths'])} pts) | **Angles:** 0–{cube['angles_deg'][-1]:.0f}°\n"
-            f"* **Detected Excitons:** Ex3 = {cube['wl_ex3']:.0f} nm ({HC_EV_NM/cube['wl_ex3']:.2f} eV), "
-            f"Ex1 = {cube['wl_ex1']:.0f} nm ({HC_EV_NM/cube['wl_ex1']:.2f} eV), "
-            f"Ex2 = {cube['wl_ex2']:.0f} nm ({HC_EV_NM/cube['wl_ex2']:.2f} eV)\n"
-            f"* **Sanity Check:** Max |R + T + ΣA − 100%| = `{cube.get('energy_err', 0.0):.4f}%` | "
-            f"Peak Active Abs = `{cube.get('peak_act_abs', float(np.max(cube['A_act_3d']))):.1f}%`"
-        )
+        if cube.get("has_nan", False) or cube.get("energy_err", 0.0) > 1e-2:
+            st.error(
+                f"Sanity Check (Tab 3 → Tab 4): Warning — Energy conservation error = `{cube.get('energy_err', 0.0):.4f}%`, "
+                f"NaN detected = `{cube.get('has_nan')}`."
+            )
+        else:
+            st.success(
+                f"**Sanity Check (Tab 3 → Tab 4): 3D TMM Cube Validated** — Ready for Tab 4 (3×3 CHO Plotter Studio)\n\n"
+                f"* **Active Layer:** `{cube['act_name']}` ({cube['thicknesses'][0]:.0f}–{cube['thicknesses'][-1]:.0f} nm) | "
+                f"**Adjacent Layers:** `{cube.get('pre_name', 'None')}` & `{cube.get('post_name', 'None')}`\n"
+                f"* **Wavelength Grid:** {cube['wavelengths'][0]:.1f}–{cube['wavelengths'][-1]:.1f} nm "
+                f"({len(cube['wavelengths'])} pts) | **Angles:** 0–{cube['angles_deg'][-1]:.0f}°\n"
+                f"* **Detected Excitons:** Ex3 = {cube['wl_ex3']:.0f} nm ({HC_EV_NM/cube['wl_ex3']:.2f} eV), "
+                f"Ex1 = {cube['wl_ex1']:.0f} nm ({HC_EV_NM/cube['wl_ex1']:.2f} eV), "
+                f"Ex2 = {cube['wl_ex2']:.0f} nm ({HC_EV_NM/cube['wl_ex2']:.2f} eV)\n"
+                f"* **Energy Balance:** Max |R + T + ΣA − 100%| = `{cube.get('energy_err', 0.0):.4f}%` | "
+                f"Peak Active Abs = `{cube.get('peak_act_abs', float(np.max(cube['A_act_3d']))):.1f}%`"
+            )
 
         adj_sweeps = cube.get("adj_sweeps", {})
         adj_keys = list(adj_sweeps.keys())
@@ -1217,13 +1089,10 @@ with tab3:
             data=npz_buf.getvalue(),
             file_name=f"{safe_s3}_TMM_Cube.npz",
             mime="application/octet-stream",
+            key="t3_dl_npz",
         )
-
-
-
-
 # ==============================================================================
-# MODULE 4: 3x3 COUPLED HARMONIC OSCILLATOR (METHOD 2) & PURE PLOTTER STUDIO
+# PART 8A: MODULE 4 — 3x3 CHO HAMILTONIAN & BARE-CAVITY LOOKUP HELPERS
 # ==============================================================================
 def solve_cho3_from_ecav(ecav_arr, g1, g2, E_ex1, E_ex2):
     n_pts = len(ecav_arr)
@@ -1235,6 +1104,7 @@ def solve_cho3_from_ecav(ecav_arr, g1, g2, E_ex1, E_ex2):
         E_lp[i], E_mp[i], E_up[i] = evals[0], evals[1], evals[2]
         hopfield[:, :, i] = (np.abs(evecs.T) ** 2) * 100.0
     return E_lp, E_mp, E_up, hopfield
+
 
 def track_tmm_bare_cavity_grid(
     n_profile_1d, nk_matrix, act_idx, ref_d_list, c_list, wavelengths, thicknesses, angles_deg, cavity_offset_nm
@@ -1280,6 +1150,9 @@ def track_tmm_bare_cavity_grid(
 
     wl_grid_full = np.array([np.interp(thicknesses, thk_sub, wl_grid_sub[ai]) for ai in range(n_ang)])
     return HC_EV_NM / np.maximum(wl_grid_full, 200.0)
+# ==============================================================================
+# PART 8B: MODULE 4 — 3x3 CHO METHOD 2 OPTIMIZER & 2D PLOTTER HELPERS
+# ==============================================================================
 def run_cho3_method2_fit(cube, target_mode="R-Dips"):
     wavelengths = cube["wavelengths"]
     thicknesses = cube["thicknesses"]
@@ -1287,12 +1160,7 @@ def run_cho3_method2_fit(cube, target_mode="R-Dips"):
     nk_matrix = cube["nk_matrix"]
     act_idx = cube["act_idx"]
     base_d_list = cube["base_d_list"]
-    c_list = cube.get(
-        "c_list",
-        ["i" if (np.isinf(d) or d >= 10000.0) else "c" for d in base_d_list],
-    )
-
-
+    c_list = cube["c_list"]
     layer_names = cube["layer_names"]
     wl_ex1, wl_ex2 = cube["wl_ex1"], cube["wl_ex2"]
     E_ex1, E_ex2 = HC_EV_NM / wl_ex1, HC_EV_NM / wl_ex2
@@ -1415,6 +1283,7 @@ def run_cho3_method2_fit(cube, target_mode="R-Dips"):
         "rms_a_mev": float(np.sqrt(np.mean(np.concatenate(errs_a) ** 2))) * 1000.0 if errs_a else 0.0,
     }
 
+
 def annotate_3branch_curves(
     ax, x_arr, x_min, x_max, y_min, y_max, ex_vals, ecav_arr, branches_dict,
     show_excitons, show_ecav, show_polaritons, unit_str="nm", base_fs=14.0
@@ -1458,6 +1327,7 @@ def annotate_3branch_curves(
         ):
             put_curve_label(branches_dict[b_name], b_name, col_b, f_hint, dy_f)
 
+
 def draw_2d_map(ax, X_grid, Y_grid, Z_data, cmap_name, vmin, vmax, is_boundary, n_bands=50):
     if is_boundary:
         levels = np.linspace(vmin, max(vmax, vmin + 1e-3), int(n_bands) + 1)
@@ -1465,11 +1335,13 @@ def draw_2d_map(ax, X_grid, Y_grid, Z_data, cmap_name, vmin, vmax, is_boundary, 
         ax.contour(X_grid, Y_grid, Z_data, levels=levels, colors="black", linewidths=0.20, alpha=0.18)
         return mappable
     return ax.pcolormesh(X_grid, Y_grid, Z_data, shading="gouraud", cmap=cmap_name, vmin=vmin, vmax=vmax)
-
+# ==============================================================================
+# PART 9/12: MODULE 4 — TAB 4 UI, INCOMING SANITY CHECK & PLOTTER CONTROLS
+# ==============================================================================
 with tab4:
     st.subheader("3×3 Coupled Harmonic Oscillator (Method 2) & Pure Plotter Studio")
     up_npz = st.file_uploader("Optional: Upload existing *_TMM_Cube.npz or *_3x3CHO_M2.npz", type=["npz"], key="t4_npz_up")
-    if up_npz is not None and st.button("Load Uploaded .npz Archive"):
+    if up_npz is not None and st.button("Load Uploaded .npz Archive", key="t4_load_npz"):
         up_npz.seek(0)
         loaded = np.load(up_npz, allow_pickle=True)
         d_dict = {k: loaded[k].item() if loaded[k].ndim == 0 else loaded[k] for k in loaded.files}
@@ -1489,11 +1361,26 @@ with tab4:
                 "rms_r_mev": float(d_dict.get("global_rms_mev", 0.0)),
                 "rms_a_mev": 0.0,
             }
+        else:
+            st.session_state["cho3_fit"] = None
+        st.rerun()
 
+    # --- TAB 4 INCOMING TMM CUBE SANITY CHECK ---
     if st.session_state["tmm_cube"] is None:
-        st.info("Run the 3D TMM Simulator in Tab 3 first (or upload a `.npz` archive above).")
+        st.warning("Sanity Check (Tab 3 → Tab 4): No 3D TMM Cube found in memory. Run Tab 3 first or upload a `.npz` archive above.")
     else:
         cube = st.session_state["tmm_cube"]
+        req_keys = ("wavelengths", "thicknesses", "angles_deg", "R_3d", "A_act_3d", "wl_ex1", "wl_ex2")
+        missing_k = [k for k in req_keys if k not in cube]
+        if missing_k:
+            st.error(f"Sanity Check (Tab 3 → Tab 4): Loaded TMM Cube is missing required arrays: {', '.join(missing_k)}")
+            st.stop()
+        else:
+            st.success(
+                f"Sanity Check (Tab 3 → Tab 4): Loaded TMM Cube for **`{cube['stack_name']}`** "
+                f"({len(cube['angles_deg'])} angles × {len(cube['wavelengths'])} wavelengths × {len(cube['thicknesses'])} thicknesses)."
+            )
+
         c_fit1, c_fit2 = st.columns([2, 1])
         tgt_t4 = c_fit1.radio("M2 Optimization Target", ["R-Dips", "A-Peaks", "Combined (R+A)"], horizontal=True, key="t4_tgt")
         if c_fit2.button("🎯 Fit 3×3 CHO Model (Method 2)", type="primary", key="t4_run"):
@@ -1502,6 +1389,15 @@ with tab4:
 
         if st.session_state["cho3_fit"] is not None:
             fit_s = st.session_state["cho3_fit"]
+
+            # --- 3x3 CHO FIT SANITY CHECK ---
+            st.info(
+                f"**3×3 CHO Fit Summary ({fit_s['target_mode']}):** "
+                f"d_pen = `{fit_s['d_pen']:.1f} nm` | "
+                f"R-Dip RMS = `{fit_s['rms_r_mev']:.1f} meV` | "
+                f"A-Peak RMS = `{fit_s['rms_a_mev']:.1f} meV`"
+            )
+
             wavelengths = cube["wavelengths"].astype(float)
             thicknesses = cube["thicknesses"].astype(float)
             angles_deg = cube["angles_deg"].astype(float)
@@ -1554,6 +1450,7 @@ with tab4:
             )
             d_t4 = c4_3.select_slider("Thickness d (nm)", options=list(thicknesses), value=float(thicknesses[len(thicknesses) // 2]), key="t4_d")
             th_t4 = c4_4.select_slider("Angle θ (deg)", options=list(angles_deg), value=0.0, key="t4_th")
+
             with st.expander("🎨 Pure Plotter Styling, Zoom & Overlays", expanded=False):
                 cs1, cs2, cs3, cs4 = st.columns(4)
                 hop_b = cs1.selectbox("Hopfield Branch", ["LP", "MP", "UP"], key="t4_hop")
@@ -1573,7 +1470,9 @@ with tab4:
                 show_ecav = co3.checkbox("Show Bare E_cav", True, key="t4_oecav")
                 show_cur = co4.checkbox("Show Cursors", True, key="t4_ocur")
                 show_ex = co5.checkbox("Show Excitons", True, key="t4_oex")
-
+# ==============================================================================
+# PART 10A: MODULE 4 — TAB 4 PLOT VIEWS 1 & 2 (THICKNESS DISPERSIONS)
+# ==============================================================================
             ti = list(thicknesses).index(d_t4)
             ai = list(angles_deg).index(th_t4)
             hi = ["LP", "MP", "UP"].index(hop_b)
@@ -1682,6 +1581,9 @@ with tab4:
                 ax_br.set_ylabel("Hopfield Fraction (%)")
                 ax_br.grid(True, alpha=0.3)
                 ax_br.legend(fontsize=8)
+# ==============================================================================
+# PART 10B: MODULE 4 — TAB 4 PLOT VIEWS 3 & 4 (ANGLE & E(k_||) DISPERSIONS)
+# ==============================================================================
             elif view_t4.startswith("3.") or view_t4.startswith("4."):
                 is_ev = view_t4.startswith("4.")
                 x_lo, x_hi, y_lo, y_hi = get_zlims(angles_deg[0], angles_deg[-1], min_ev if is_ev else min_wl, max_ev if is_ev else max_wl)
@@ -1772,7 +1674,9 @@ with tab4:
                 ax_br.set_ylabel("Hopfield Fraction (%)")
                 ax_br.grid(True, alpha=0.3)
                 ax_br.legend(fontsize=8)
-
+# ==============================================================================
+# PART 11/12: MODULE 4 — TAB 4 PLOT VIEWS 5 & 6 (HOPFIELD, COUPLING & RESIDUALS)
+# ==============================================================================
             elif view_t4.startswith("5."):
                 max_g_mev = max(float(np.max(g2_d)) * 1150.0, 250.0)
                 x_lo, x_hi, y_lo, y_hi = get_zlims(thicknesses[0], thicknesses[-1], 0.0, max_g_mev)
@@ -1823,6 +1727,7 @@ with tab4:
                 ax_br.set_ylabel("Hopfield Fraction (%)")
                 ax_br.grid(True, alpha=0.3)
                 ax_br.legend(fontsize=8)
+
             elif view_t4.startswith("6."):
                 x_lo, x_hi, y_lo, y_hi = get_zlims(thicknesses[0], thicknesses[-1], -120.0, 120.0)
 
@@ -1883,7 +1788,9 @@ with tab4:
                 ax_br.set_ylabel("Energy Separation (meV)")
                 ax_br.grid(True, alpha=0.3)
                 ax_br.legend(fontsize=8)
-
+# ==============================================================================
+# PART 12/12: MODULE 4 — SINGLE-PANEL ISOLATION, CLEANUP & EXPORTS
+# ==============================================================================
             fig4.tight_layout()
 
             panel_map = {
@@ -1915,11 +1822,14 @@ with tab4:
 
             png_buf = io.BytesIO()
             fig4.savefig(png_buf, format="png", dpi=300, bbox_inches="tight")
+            plt.close(fig4)
+
             col_dl1.download_button(
                 "🖼️ Download High-Res Figure (300 DPI PNG)",
                 data=png_buf.getvalue(),
                 file_name=f"{safe_stk}_3x3CHO_View{v_tag}_d{d_t4:.0f}_th{th_t4:.0f}.png",
                 mime="image/png",
+                key="t4_dl_png",
             )
 
             out_xl = io.BytesIO()
@@ -1958,4 +1868,5 @@ with tab4:
                 data=out_xl.getvalue(),
                 file_name=f"{safe_stk}_3x3CHO_M2_d{d_t4:.0f}_th{th_t4:.0f}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="t4_dl_xl",
             )
