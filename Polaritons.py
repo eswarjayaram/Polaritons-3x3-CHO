@@ -613,10 +613,17 @@ with tab2:
         load_json_up = st.file_uploader(
             "Optional: Load an existing Stack (.json)", type=["json"], key="t2_json_up"
         )
-        if load_json_up is not None and st.button("Load Uploaded JSON"):
-            load_json_up.seek(0)
-            loaded_cfg = json.load(load_json_up)
-            st.session_state["stack_config"] = loaded_cfg
+        if load_json_up is not None:
+            file_sig = f"{load_json_up.name}_{load_json_up.size}"
+            if st.session_state.get("last_loaded_json_sig") != file_sig:
+                load_json_up.seek(0)
+                st.session_state["stack_config"] = json.load(load_json_up)
+                st.session_state["last_loaded_json_sig"] = file_sig
+                for k in list(st.session_state.keys()):
+                    if k.startswith(("t2_n_", "t2_d_", "t2_a_", "t2_src_", "t2_nv_", "t2_kv_", "t2_num_int", "t2_stk_name", "t2_dir")):
+                        del st.session_state[k]
+                st.rerun()
+
             # Clear cached layer widget keys so Streamlit reads the new JSON values
             for k in list(st.session_state.keys()):
                 if k.startswith(("t2_n_", "t2_d_", "t2_a_", "t2_src_", "t2_nv_", "t2_kv_", "t2_num_int", "t2_stk_name", "t2_dir")):
